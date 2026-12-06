@@ -6,7 +6,7 @@
 
 AIdea Server 正在演进为开源个人 AI Agent 的后端运行时。V3 已在 `main` 分支开发，尚未正式发布。日常使用或自托管请选择 V2。
 
-[官网与 V2.0 下载](https://ai.aicode.cc) · [Web 在线体验（V2.0）](https://app.aicode.cc)
+[官网与 V2.0 下载](https://aidea.gulu.ai) · [Web 在线体验（V2.0）](https://app.aicode.cc)
 
 ## 版本说明
 

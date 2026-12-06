@@ -6,7 +6,7 @@ English | [简体中文](./README.zh-CN.md)
 
 AIdea Server is evolving into the backend runtime for an open-source Personal AI Agent. V3 is in development on `main` and has no official release yet. Use V2 for daily use or self-hosting.
 
-[Official Website & V2.0 Downloads](https://ai.aicode.cc) · [Web App (V2.0)](https://app.aicode.cc)
+[Official Website & V2.0 Downloads](https://aidea.gulu.ai) · [Web App (V2.0)](https://app.aicode.cc)
 
 ## Versions
 
