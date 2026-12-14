@@ -2,12 +2,12 @@ package chat
 
 import (
 	"context"
+	"errors"
 	"strings"
 
 	openai2 "github.com/mylxsw/aidea-server/pkg/ai/openai"
 	"github.com/mylxsw/aidea-server/pkg/misc"
 	"github.com/mylxsw/aidea-server/pkg/uploader"
-
 	"github.com/mylxsw/asteria/log"
 	"github.com/mylxsw/go-utils/array"
 	"github.com/sashabaranov/go-openai"
@@ -21,18 +21,21 @@ func NewOpenAIChat(oai openai2.Client) *OpenAIChat {
 	return &OpenAIChat{oai: oai}
 }
 
-func (chat *OpenAIChat) initRequest(req Request) (*openai.ChatCompletionRequest, error) {
-	req.Model = strings.TrimPrefix(req.Model, "openai:")
-
+func completionRequest(req Request) openai.ChatCompletionRequest {
 	var systemMessages []openai.ChatCompletionMessage
 	var contextMessages []openai.ChatCompletionMessage
 
 	for _, msg := range req.Messages {
 		m := openai.ChatCompletionMessage{
-			Role:    msg.Role,
-			Content: msg.Content,
+			Role:             msg.Role,
+			Content:          msg.Content,
+			ToolCallID:       nativeID(msg.ToolCallID),
+			Name:             msg.Name,
+			ReasoningContent: msg.ReasoningContent,
 		}
-
+		for _, c := range msg.ToolCalls {
+			m.ToolCalls = append(m.ToolCalls, openai.ToolCall{ID: nativeID(c.ID), Type: c.Type, Function: c.Function})
+		}
 		if len(msg.MultipartContents) > 0 {
 			m.Content = ""
 			m.MultiContent = array.Map(msg.MultipartContents, func(item *MultipartContent, _ int) openai.ChatMessagePart {
@@ -74,102 +77,186 @@ func (chat *OpenAIChat) initRequest(req Request) (*openai.ChatCompletionRequest,
 	}
 
 	messages := append(systemMessages, contextMessages...)
-	return &openai.ChatCompletionRequest{
-		Model:       req.Model,
-		Messages:    messages,
-		MaxTokens:   req.MaxTokens,
-		Temperature: float32(req.Temperature),
-	}, nil
+	r := openai.ChatCompletionRequest{
+		Tools:           req.Tools,
+		ToolChoice:      req.ToolChoice,
+		ReasoningEffort: req.ReasoningEffort,
+		Model:           req.Model,
+		Messages:        messages,
+		MaxTokens:       req.MaxTokens,
+		Temperature:     float32(req.Temperature),
+	}
+	if req.ParallelToolCalls != nil {
+		r.ParallelToolCalls = *req.ParallelToolCalls
+	}
+	if req.Stream {
+		r.StreamOptions = req.StreamOptions
+	}
+	if req.AgentRequest() && (strings.HasPrefix(req.Model, "o3") || strings.HasPrefix(req.Model, "o1")) {
+		r.MaxCompletionTokens, r.MaxTokens, r.Temperature = r.MaxTokens, 0, 0
+	}
+	return r
 }
 
-func (chat *OpenAIChat) Chat(ctx context.Context, req Request) (*Response, error) {
-	openaiReq, err := chat.initRequest(req)
-	if err != nil {
-		return nil, err
+func completionError(err error) error {
+	if strings.Contains(err.Error(), "content management policy") {
+		return ErrContentFilter
 	}
-
-	res, err := chat.oai.CreateChatCompletion(ctx, *openaiReq)
-	if err != nil {
-		if strings.Contains(err.Error(), "content management policy") {
-			log.With(err).Errorf("违反 Azure OpenAI 内容管理策略")
-			return nil, ErrContentFilter
-		}
-
-		return nil, err
-	}
-
-	return &Response{
-		Text: array.Reduce(
-			res.Choices,
-			func(carry string, item openai.ChatCompletionChoice) string {
-				return carry + "\n" + item.Message.Content
-			},
-			"",
-		),
-		InputTokens:  res.Usage.PromptTokens,
-		OutputTokens: res.Usage.CompletionTokens,
-	}, nil
+	return err
 }
 
-func (chat *OpenAIChat) ChatStream(ctx context.Context, req Request) (<-chan Response, error) {
-	openaiReq, err := chat.initRequest(req)
-	if err != nil {
-		return nil, err
+func (r *Response) appendChoice(content, reasoningContent, reasoning string, calls []openai.ToolCall, finish openai.FinishReason) {
+	r.Text += content
+	if reasoningContent == "" {
+		reasoningContent = reasoning
 	}
+	r.ReasoningContent += reasoningContent
+	for _, c := range calls {
+		r.ToolCalls = append(r.ToolCalls, ToolCall(c))
+	}
+	if finish != "" {
+		r.FinishReason = string(finish)
+	}
+}
 
-	openaiReq.Stream = true
+func (r *Response) setUsage(u *Usage) {
+	if u != nil {
+		r.Usage = u
+		r.InputTokens = u.PromptTokens
+		r.OutputTokens = u.CompletionTokens
+	}
+}
 
-	stream, err := chat.oai.ChatStream(ctx, *openaiReq)
-	if err != nil {
-		if strings.Contains(err.Error(), "content management policy") {
-			log.WithFields(log.Fields{
-				"error":   err,
-				"message": req.assembleMessage(),
-				"model":   req.Model,
-				"room_id": req.RoomID,
-			}).Errorf("违反 Azure OpenAI 内容管理策略")
-			return nil, ErrContentFilter
+type completeFunc func(context.Context, openai.ChatCompletionRequest) (openai.ChatCompletionResponse, error)
+
+func checkCompletionTools(req openai.ChatCompletionRequest) error {
+	if len(req.Tools) > 0 || req.ToolChoice != nil {
+		return checkModelTools(req.Model, true)
+	}
+	for _, m := range req.Messages {
+		if m.Role == "tool" || len(m.ToolCalls) > 0 {
+			return checkModelTools(req.Model, true)
 		}
+	}
+	return nil
+}
 
+func complete(ctx context.Context, req openai.ChatCompletionRequest, send completeFunc) (*Response, error) {
+	if err := checkCompletionTools(req); err != nil {
 		return nil, err
 	}
+	req.StreamOptions = nil
+	data, err := send(ctx, req)
+	if err != nil {
+		return nil, completionError(err)
+	}
+	r := &Response{}
+	r.setUsage(&data.Usage)
+	if len(data.Choices) > 0 {
+		if len(data.Choices) != 1 || data.Choices[0].Index != 0 {
+			return nil, openai2.ErrUnexpectedChoices
+		}
+		choice := data.Choices[0]
+		m := choice.Message
+		r.appendChoice(m.Content, m.ReasoningContent, m.Reasoning, m.ToolCalls, choice.FinishReason)
+	}
+	return r, nil
+}
 
-	res := make(chan Response)
+type reasoningMode int
+
+const (
+	legacyText reasoningMode = iota
+	legacyDeepSeek
+	legacyRouter
+	standardReasoning
+)
+
+func (req Request) reasoningMode(legacy reasoningMode) reasoningMode {
+	if req.OpenAIProtocol || req.AgentRequest() {
+		return standardReasoning
+	}
+	return legacy
+}
+
+type streamFunc func(context.Context, openai.ChatCompletionRequest) (<-chan openai2.ChatStreamResponse, error)
+
+func completeStream(ctx context.Context, req openai.ChatCompletionRequest, mode reasoningMode, send streamFunc) (<-chan Response, error) {
+	if err := checkCompletionTools(req); err != nil {
+		return nil, err
+	}
+	req.Stream = true
+	if mode != standardReasoning {
+		ctx = openai2.LegacyStreamContext(ctx)
+	}
+	stream, err := send(ctx, req)
+	if err != nil {
+		return nil, completionError(err)
+	}
+	if stream == nil {
+		return nil, errors.New("missing OpenAI response stream")
+	}
+	out := make(chan Response)
 	go func() {
-		defer close(res)
-
+		defer close(out)
 		for {
+			var data openai2.ChatStreamResponse
+			var ok bool
 			select {
 			case <-ctx.Done():
 				return
-			case data, ok := <-stream:
+			case data, ok = <-stream:
 				if !ok {
 					return
 				}
-
-				if data.Code != "" {
-					res <- Response{
-						Error:     data.ErrorMessage,
-						ErrorCode: data.Code,
+			}
+			if data.Done && mode != standardReasoning {
+				continue
+			}
+			r := Response{Error: data.ErrorMessage, ErrorCode: data.Code, StreamEnd: data.Done}
+			if chunk := data.ChatResponse; chunk != nil {
+				r.setUsage(chunk.Usage)
+				r.PromptReported, r.CompletionReported = data.PromptReported, data.CompletionReported
+				choice, err := openai2.SingleStreamChoice(chunk.Choices)
+				if err != nil {
+					r = Response{ErrorCode: "INVALID_CHOICES", Error: err.Error()}
+				} else if choice != nil {
+					d := choice.Delta
+					// V2 consumed exactly one vendor-specific field, or none.
+					if mode != legacyDeepSeek && mode != standardReasoning {
+						d.ReasoningContent = ""
 					}
-					return
-				}
-
-				res <- Response{
-					Text: array.Reduce(
-						data.ChatResponse.Choices,
-						func(carry string, item openai.ChatCompletionStreamChoice) string {
-							return carry + item.Delta.Content
-						},
-						"",
-					),
+					if mode != legacyRouter && mode != standardReasoning {
+						d.Reasoning = ""
+					}
+					r.appendChoice(d.Content, d.ReasoningContent, d.Reasoning, d.ToolCalls, choice.FinishReason)
 				}
 			}
+			select {
+			case <-ctx.Done():
+				return
+			case out <- r:
+			}
+			if r.ErrorCode != "" {
+				return
+			}
 		}
-
 	}()
+	return out, nil
+}
 
-	return res, nil
+func (chat *OpenAIChat) initRequest(req Request) openai.ChatCompletionRequest {
+	req.Model = strings.TrimPrefix(req.Model, "openai:")
+	return completionRequest(req)
+}
+
+func (chat *OpenAIChat) Chat(ctx context.Context, req Request) (*Response, error) {
+	return complete(ctx, chat.initRequest(req), chat.oai.CreateChatCompletion)
+}
+
+func (chat *OpenAIChat) ChatStream(ctx context.Context, req Request) (<-chan Response, error) {
+	req.Stream = true
+	return completeStream(ctx, chat.initRequest(req), req.reasoningMode(legacyText), chat.oai.ChatStream)
 }
 
 func (chat *OpenAIChat) MaxContextLength(model string) int {

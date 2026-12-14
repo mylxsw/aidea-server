@@ -6,16 +6,17 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/bcicen/jstream"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
 	"github.com/mylxsw/aidea-server/config"
 	"github.com/mylxsw/aidea-server/pkg/misc"
 	"github.com/mylxsw/aidea-server/pkg/proxy"
 	"github.com/mylxsw/glacier/infra"
 	"github.com/mylxsw/go-utils/array"
 	"gopkg.in/resty.v1"
-	"io"
-	"net/http"
-	"time"
 )
 
 const (
@@ -69,10 +70,49 @@ func NewGoogleAI(serverURL string, apiKey string) *GoogleAI {
 	}
 }
 
+type Tool struct {
+	FunctionDeclarations []Declaration `json:"functionDeclarations"`
+}
+
+type Declaration struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	Parameters  any    `json:"parameters,omitempty"`
+}
+
+type ToolConfig struct {
+	Calling CallingConfig `json:"functionCallingConfig"`
+}
+
+type CallingConfig struct {
+	Mode    string   `json:"mode"`
+	Allowed []string `json:"allowedFunctionNames,omitempty"`
+}
+
+type ThinkingConfig struct {
+	Budget          int  `json:"thinkingBudget"`
+	IncludeThoughts bool `json:"includeThoughts"`
+}
+
+type FunctionCall struct {
+	ID   string          `json:"id,omitempty"`
+	Name string          `json:"name"`
+	Args json.RawMessage `json:"args,omitempty"`
+}
+
+type FunctionResponse struct {
+	ID       string          `json:"id,omitempty"`
+	Name     string          `json:"name"`
+	Response json.RawMessage `json:"response"`
+}
+
 type Request struct {
-	Contents         []Message         `json:"contents,omitempty"`
-	SafetySettings   []SafetySetting   `json:"safetySettings,omitempty"`
-	GenerationConfig *GenerationConfig `json:"generationConfig,omitempty"`
+	Tools             []Tool            `json:"tools,omitempty"`
+	ToolConfig        *ToolConfig       `json:"toolConfig,omitempty"`
+	SystemInstruction *Message          `json:"systemInstruction,omitempty"`
+	Contents          []Message         `json:"contents,omitempty"`
+	SafetySettings    []SafetySetting   `json:"safetySettings,omitempty"`
+	GenerationConfig  *GenerationConfig `json:"generationConfig,omitempty"`
 }
 
 func (req *Request) HasImage() bool {
@@ -93,11 +133,12 @@ type SafetySetting struct {
 }
 
 type GenerationConfig struct {
-	StopSequences   []string `json:"stopSequences,omitempty"`
-	Temperature     float64  `json:"temperature,omitempty"`
-	MaxOutputTokens int      `json:"maxOutputTokens,omitempty"`
-	TopP            float64  `json:"topP,omitempty"`
-	TopK            int      `json:"topK,omitempty"`
+	ThinkingConfig  *ThinkingConfig `json:"thinkingConfig,omitempty"`
+	StopSequences   []string        `json:"stopSequences,omitempty"`
+	Temperature     float64         `json:"temperature,omitempty"`
+	MaxOutputTokens int             `json:"maxOutputTokens,omitempty"`
+	TopP            float64         `json:"topP,omitempty"`
+	TopK            int             `json:"topK,omitempty"`
 }
 
 type Message struct {
@@ -106,8 +147,12 @@ type Message struct {
 }
 
 type MessagePart struct {
-	Text       string                 `json:"text,omitempty"`
-	InlineData *MessagePartInlineData `json:"inlineData,omitempty"`
+	FunctionCall     *FunctionCall          `json:"functionCall,omitempty"`
+	FunctionResponse *FunctionResponse      `json:"functionResponse,omitempty"`
+	Thought          bool                   `json:"thought,omitempty"`
+	Signature        string                 `json:"thoughtSignature,omitempty"`
+	Text             string                 `json:"text,omitempty"`
+	InlineData       *MessagePartInlineData `json:"inlineData,omitempty"`
 }
 
 type MessagePartInlineData struct {
@@ -115,7 +160,15 @@ type MessagePartInlineData struct {
 	Data     string `json:"data,omitempty"`
 }
 
+type UsageMetadata struct {
+	Prompt     int `json:"promptTokenCount"`
+	Candidates int `json:"candidatesTokenCount"`
+	Thoughts   int `json:"thoughtsTokenCount"`
+	Total      int `json:"totalTokenCount"`
+}
+
 type Response struct {
+	Usage          *UsageMetadata  `json:"usageMetadata,omitempty"`
 	Candidates     []Candidate     `json:"candidates,omitempty"`
 	PromptFeedback *PromptFeedback `json:"promptFeedback,omitempty"`
 	Error          *ErrorResponse  `json:"error,omitempty"`
@@ -172,6 +225,9 @@ func (ai *GoogleAI) Chat(ctx context.Context, model string, req Request) (*Respo
 	}
 
 	if resp.StatusCode() != http.StatusOK {
+		if chatResponse.Error == nil {
+			return nil, fmt.Errorf("chat failed, status code: %d", resp.StatusCode())
+		}
 		return nil, fmt.Errorf("chat failed, status code: %d, %s", resp.StatusCode(), chatResponse.Error.Message)
 	}
 
@@ -205,13 +261,14 @@ func (ai *GoogleAI) ChatStream(ctx context.Context, model string, req Request) (
 	}
 
 	if httpResp.StatusCode < http.StatusOK || httpResp.StatusCode >= http.StatusBadRequest {
+		defer httpResp.Body.Close()
 		respBody, _ := io.ReadAll(httpResp.Body)
 		var chatResponse []Response
 		if err := json.Unmarshal(respBody, &chatResponse); err != nil {
 			return nil, err
 		}
 
-		if len(chatResponse) == 0 {
+		if len(chatResponse) == 0 || chatResponse[0].Error == nil {
 			return nil, fmt.Errorf("chat failed, status code: %d", httpResp.StatusCode)
 		}
 
@@ -225,19 +282,58 @@ func (ai *GoogleAI) ChatStream(ctx context.Context, model string, req Request) (
 			close(res)
 		}()
 
-		reader := bufio.NewReader(httpResp.Body)
-		decoder := jstream.NewDecoder(reader, 1)
-		for obj := range decoder.EmitKV().Stream() {
-			data, _ := json.Marshal(obj.Value)
-			var ret Response
-			_ = json.Unmarshal(data, &ret)
-
+		emit := func(r Response) bool {
 			select {
 			case <-ctx.Done():
-			case res <- ret:
+				return false
+			case res <- r:
+				return true
 			}
 		}
+		if err := decodeStream(httpResp.Body, strings.HasPrefix(httpResp.Header.Get("Content-Type"), "text/event-stream"), emit); err != nil {
+			emit(Response{Error: &ErrorResponse{Status: "decode_error", Code: 500, Message: err.Error()}})
+		}
 	}()
-
 	return res, nil
+}
+
+// Google returns a JSON array by default. Compatible gateways can send SSE.
+func decodeStream(body io.Reader, sse bool, emit func(Response) bool) error {
+	if sse {
+		scanner := bufio.NewScanner(body)
+		scanner.Buffer(nil, 16<<20)
+		for scanner.Scan() {
+			data, ok := strings.CutPrefix(scanner.Text(), "data:")
+			if !ok {
+				continue
+			}
+			data = strings.TrimSpace(data)
+			if data == "[DONE]" {
+				return nil
+			}
+			var r Response
+			if err := json.Unmarshal([]byte(data), &r); err != nil {
+				return err
+			}
+			if !emit(r) {
+				return nil
+			}
+		}
+		return scanner.Err()
+	}
+	dec := json.NewDecoder(body)
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('[') {
+		return fmt.Errorf("invalid Gemini stream")
+	}
+	for dec.More() {
+		var r Response
+		if err := dec.Decode(&r); err != nil {
+			return err
+		}
+		if !emit(r) {
+			return nil
+		}
+	}
+	_, err := dec.Token()
+	return err
 }

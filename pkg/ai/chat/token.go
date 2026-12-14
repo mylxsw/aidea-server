@@ -10,6 +10,18 @@ import (
 
 // ReduceMessageContextUpToContextWindow 减少对话上下文到指定的上下文窗口大小
 func ReduceMessageContextUpToContextWindow(messages Messages, maxContext int) Messages {
+	// Keep the active user turn intact even if it spans several tool rounds.
+	if messages.hasTools() {
+		for i := len(messages) - 1; i >= 0; i-- {
+			if messages[i].Role == "user" {
+				if maxContext <= 0 {
+					return messages[i:]
+				}
+				maxContext--
+			}
+		}
+		return messages
+	}
 	// q+a q+a ... q+a q
 	// max = 2 , total = 3 => total[total - max:]
 	if len(messages)-1 > maxContext*2 {
@@ -21,6 +33,25 @@ func ReduceMessageContextUpToContextWindow(messages Messages, maxContext int) Me
 
 // ReduceMessageContext 递归减少对话上下文
 func ReduceMessageContext(messages Messages, model string, maxTokens int) (reducedMessages Messages, tokenCount int, err error) {
+	if messages.hasTools() {
+		if err := (Request{Messages: messages}).ValidateTools(); err != nil {
+			return nil, 0, err
+		}
+		// Only discard complete older turns. Reject an oversized active turn.
+		for {
+			if len(messages) == 0 || messages[0].Role == "tool" {
+				return nil, 0, ErrContextExceedLimit
+			}
+			num, err := MessageTokenCount(messages, model)
+			if err != nil || num <= maxTokens {
+				return messages, num, err
+			}
+			messages = messages[1:]
+			for len(messages) > 0 && messages[0].Role != "user" {
+				messages = messages[1:]
+			}
+		}
+	}
 	num, err := MessageTokenCount(messages, model)
 	if err != nil {
 		return nil, 0, fmt.Errorf("MessageTokenCount: %v", err)
@@ -76,6 +107,9 @@ func MessageTokenCount(messages Messages, model string) (numTokens int, err erro
 
 	for _, message := range messages {
 		numTokens += tokensPerMessage
+		if extra := message.toolContext(); extra != "" {
+			numTokens += len(tkm.Encode(extra, nil, nil))
+		}
 		if len(message.MultipartContents) > 0 {
 			for _, content := range message.MultipartContents {
 				if content.Type == "image_url" {
@@ -88,7 +122,7 @@ func MessageTokenCount(messages Messages, model string) (numTokens int, err erro
 						// https://docs.anthropic.com/claude/docs/vision#image-costs
 						numTokens += 1000
 					} else {
-						if content.ImageURL.Detail == "low" {
+						if content.ImageURL != nil && content.ImageURL.Detail == "low" {
 							numTokens += 65
 						} else {
 							// TODO 【价格昂贵，尽量避免】这里可能为 high 或者 auto，简单起见，auto 按照 high 处理

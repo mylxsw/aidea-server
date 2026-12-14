@@ -2,6 +2,7 @@ package openai
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -136,27 +137,111 @@ func (client *realClientImpl) client(model string) *openai.Client {
 }
 
 func (client *realClientImpl) CreateChatCompletion(ctx context.Context, request openai.ChatCompletionRequest) (response openai.ChatCompletionResponse, err error) {
-	if log.DebugEnabled() {
-		log.With(request).Debug("create chat completion")
+	if len(client.clients) == 0 {
+		return response, errNoClient
 	}
-	return client.client(request.Model).CreateChatCompletion(ctx, request)
+	if log.DebugEnabled() {
+		log.F(log.M{"model": request.Model}).Debug("create chat completion")
+	}
+	return client.client(request.Model).CreateChatCompletion(toolContext(ctx, request), request)
 }
 
 func (client *realClientImpl) CreateChatCompletionStream(ctx context.Context, request openai.ChatCompletionRequest) (stream *openai.ChatCompletionStream, err error) {
+	if len(client.clients) == 0 {
+		return nil, errNoClient
+	}
 	if log.DebugEnabled() {
-		log.With(request).Debug("create chat completion stream")
+		log.F(log.M{"model": request.Model}).Debug("create chat completion stream")
 	}
 
-	return client.client(request.Model).CreateChatCompletionStream(ctx, request)
+	return client.client(request.Model).CreateChatCompletionStream(toolContext(ctx, request), request)
 }
 
 type ChatStreamResponse struct {
-	Code         string `json:"code,omitempty"`
-	ErrorMessage string `json:"error_message,omitempty"`
-	ChatResponse *openai.ChatCompletionStreamResponse
+	PromptReported     bool   `json:"-"`
+	CompletionReported bool   `json:"-"`
+	Done               bool   `json:"-"`
+	Code               string `json:"code,omitempty"`
+	ErrorMessage       string `json:"error_message,omitempty"`
+	ChatResponse       *openai.ChatCompletionStreamResponse
+}
+
+var ErrUnexpectedChoices = errors.New("expected a single upstream choice at index zero")
+
+// A frame can carry usage without choices. Parallel calls belong in one
+// delta, never in separate choices, even when both claim index zero.
+func SingleStreamChoice(choices []openai.ChatCompletionStreamChoice) (*openai.ChatCompletionStreamChoice, error) {
+	if len(choices) == 0 {
+		return nil, nil
+	}
+	if len(choices) != 1 || choices[0].Index != 0 {
+		return nil, ErrUnexpectedChoices
+	}
+	return &choices[0], nil
+}
+
+type legacyStreamKey struct{}
+
+// V2 providers historically closed the connection without a DONE marker.
+func LegacyStreamContext(ctx context.Context) context.Context {
+	return context.WithValue(ctx, legacyStreamKey{}, true)
+}
+
+// Recv drops unknown fields and the SDK only recognizes errors at the
+// beginning of the JSON object. Decode the envelope before forwarding it.
+func readChunk(stream *openai.ChatCompletionStream, finished bool) (ChatStreamResponse, error) {
+	var frame struct {
+		openai.ChatCompletionStreamResponse
+		Error *json.RawMessage `json:"error"`
+		// The SDK uses ints, which lose the distinction between zero and absent.
+		Usage *struct {
+			openai.Usage
+			Prompt     *int `json:"prompt_tokens"`
+			Completion *int `json:"completion_tokens"`
+		} `json:"usage"`
+	}
+	raw, err := stream.RecvRaw()
+	if err != nil {
+		return ChatStreamResponse{}, err
+	}
+	if err = json.Unmarshal(raw, &frame); err != nil {
+		return ChatStreamResponse{}, err
+	}
+	if frame.Error != nil {
+		return ChatStreamResponse{}, errors.New("upstream stream error")
+	}
+	if finished && (len(frame.Choices) != 0 || frame.Usage == nil) {
+		return ChatStreamResponse{}, errors.New("unexpected chunk after finish")
+	}
+	choice, err := SingleStreamChoice(frame.Choices)
+	if err != nil {
+		return ChatStreamResponse{}, err
+	}
+	if choice != nil {
+		switch choice.FinishReason {
+		case "", "stop", "length", "tool_calls", "content_filter", "function_call":
+		default:
+			return ChatStreamResponse{}, errors.New("invalid upstream finish reason")
+		}
+	}
+	chunk := ChatStreamResponse{ChatResponse: &frame.ChatCompletionStreamResponse}
+	if u := frame.Usage; u != nil {
+		chunk.ChatResponse.Usage = &u.Usage
+		if u.Prompt != nil {
+			chunk.PromptReported = true
+			u.PromptTokens = *u.Prompt
+		}
+		if u.Completion != nil {
+			chunk.CompletionReported = true
+			u.CompletionTokens = *u.Completion
+		}
+	}
+	return chunk, nil
 }
 
 func (client *realClientImpl) ChatStream(ctx context.Context, request openai.ChatCompletionRequest) (<-chan ChatStreamResponse, error) {
+	end := &streamEnd{}
+	ctx = context.WithValue(ctx, streamEndKey{}, end)
 	stream, err := client.CreateChatCompletionStream(ctx, request)
 	if err != nil {
 		return nil, err
@@ -170,9 +255,19 @@ func (client *realClientImpl) ChatStream(ctx context.Context, request openai.Cha
 			stream.Close()
 		}()
 
+		finished := false
 		for {
-			response, err := stream.Recv()
+			response, err := readChunk(stream, finished)
+			if errors.Is(err, io.EOF) && !end.done && ctx.Value(legacyStreamKey{}) == nil {
+				err = io.ErrUnexpectedEOF
+			}
 			if errors.Is(err, io.EOF) {
+				if !finished && end.done {
+					select {
+					case <-ctx.Done():
+					case res <- ChatStreamResponse{Done: true}:
+					}
+				}
 				return
 			}
 
@@ -184,10 +279,13 @@ func (client *realClientImpl) ChatStream(ctx context.Context, request openai.Cha
 				return
 			}
 
+			if choices := response.ChatResponse.Choices; len(choices) == 1 && choices[0].FinishReason != "" {
+				finished = true
+			}
 			select {
 			case <-ctx.Done():
 				return
-			case res <- ChatStreamResponse{ChatResponse: &response}:
+			case res <- response:
 			}
 		}
 	}()

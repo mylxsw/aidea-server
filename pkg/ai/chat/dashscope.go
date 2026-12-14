@@ -143,6 +143,14 @@ func (ds *DashScopeChat) initRequest(req Request) dashscope.ChatRequest {
 }
 
 func (ds *DashScopeChat) Chat(ctx context.Context, req Request) (*Response, error) {
+	if req.OpenAIProtocol || req.AgentRequest() {
+		client, err := ds.dashscope.CompatibleClient()
+		if err != nil {
+			return nil, err
+		}
+		req.Model = strings.TrimPrefix(req.Model, "灵积:")
+		return NewOpenAIChat(client).Chat(ctx, req)
+	}
 	chatReq := ds.initRequest(req)
 	resp, err := ds.dashscope.Chat(ctx, chatReq)
 	if err != nil {
@@ -161,6 +169,14 @@ func (ds *DashScopeChat) Chat(ctx context.Context, req Request) (*Response, erro
 }
 
 func (ds *DashScopeChat) ChatStream(ctx context.Context, req Request) (<-chan Response, error) {
+	if req.OpenAIProtocol || req.AgentRequest() {
+		client, err := ds.dashscope.CompatibleClient()
+		if err != nil {
+			return nil, err
+		}
+		req.Model = strings.TrimPrefix(req.Model, "灵积:")
+		return NewOpenAIChat(client).ChatStream(ctx, req)
+	}
 	stream, err := ds.dashscope.ChatStream(ctx, ds.initRequest(req))
 	if err != nil {
 		return nil, err
