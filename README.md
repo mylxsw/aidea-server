@@ -49,7 +49,9 @@ go build -o build/debug/aidea-server main.go
 
 ## Community
 
-Add `x-prometheus` on WeChat for an invitation to the technical discussion group. Scan the QR code to follow the WeChat official account.
+Follow [@mylxsw on X](https://x.com/mylxsw) for product updates and development progress.
+
+Add `x-prometheus` on WeChat for an invitation to the technical discussion group, or scan the QR code below to follow the WeChat official account.
 
 <img src="https://github.com/mylxsw/aidea-server/assets/2330911/376a3b9f-eacd-45c6-9630-39eb720ba097" alt="WeChat Official Account QR code" width="500">
 
