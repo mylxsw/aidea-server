@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/mylxsw/aidea-server/config"
+	"github.com/mylxsw/aidea-server/pkg/ai/anthropic"
 	"github.com/mylxsw/aidea-server/pkg/ai/chat"
 	"github.com/mylxsw/aidea-server/pkg/ai/openai"
 	"github.com/mylxsw/aidea-server/pkg/ai/streamwriter"
@@ -37,7 +38,24 @@ func TestAgentUpstreamTermination(t *testing.T) {
 		{"complete but bare EOF", complete, false},
 		{"invalid reason", complete + strings.Replace(stop, "tool_calls", "unknown", 1), false},
 		{"reasoning only", `data: {"choices":[{"delta":{"reasoning_content":"plan"},"finish_reason":"stop"}]}` + "\n\n" + done, false},
-		{"explicit finish", complete + stop, true},
+		{"finish then bare EOF", complete + stop, false},
+		{"error first", complete + `data: {"error":{"message":"stream failed","code":502}}` + "\n\n" + done, false},
+		{"error after id", complete + `data: {"id":"same","error":{"message":"stream failed","code":502}}` + "\n\n" + done, false},
+		{"invalid then valid finish", complete + strings.Replace(stop, "tool_calls", "error", 1) + stop + done, false},
+		{"delta after finish", complete + stop + complete, false},
+		{"delta after finish with done", complete + stop + complete + done, false},
+		{"duplicate finish", complete + stop + stop + done, false},
+		{"zero completion", complete + stop + `data: {"choices":[],"usage":{"completion_tokens":0,"total_tokens":987}}
+
+` + done, true},
+		{"zero usage", complete + stop + `data: {"choices":[],"usage":{"prompt_tokens":0,"completion_tokens":0}}
+
+` + done, true},
+		{"split usage", complete + stop + `data: {"choices":[],"usage":{"prompt_tokens":987}}
+
+data: {"choices":[],"usage":{"completion_tokens":43}}
+
+` + done, true},
 		{"normal terminal", complete + done, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -57,6 +75,19 @@ func TestAgentUpstreamTermination(t *testing.T) {
 			body := w.Body.String()
 			for _, marker := range []string{`"finish_reason":"tool_calls"`, `"usage":`, "[DONE]"} {
 				require.Equal(t, tc.ok, strings.Contains(body, marker), body)
+			}
+			if tc.name == "zero completion" {
+				require.Contains(t, body, `"prompt_tokens":987`)
+				require.Contains(t, body, `"completion_tokens":0`)
+			}
+			if tc.name == "zero usage" {
+				require.Contains(t, body, `"prompt_tokens":0`)
+				require.Contains(t, body, `"completion_tokens":0`)
+			}
+			if tc.name == "split usage" {
+				require.Contains(t, body, `"prompt_tokens":987`)
+				require.Contains(t, body, `"completion_tokens":43`)
+				require.Contains(t, body, `"total_tokens":1030`)
 			}
 			if !tc.ok {
 				require.Empty(t, result)
@@ -234,4 +265,37 @@ func TestAgentPartialUsage(t *testing.T) {
 			require.Equal(t, 7, got.CompletionTokens)
 		}
 	}
+}
+
+func TestAgentClaudeV2FirstFrame(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, `data: {"type":"message_start","message":{"usage":{"input_tokens":3}}}
+
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello world"}}
+
+data: {"type":"content_block_stop","index":0}
+
+data: {"type":"message_stop"}
+
+`)
+	}))
+	defer srv.Close()
+	ctl := OpenAIController{chat: chat.NewAnthropicChat(anthropic.New(srv.URL, "test", srv.Client()))}
+	w := httptest.NewRecorder()
+	sw, req, err := streamwriter.New[chat.Request](false, false, httptest.NewRequest("POST", "/", strings.NewReader(`{"model":"claude","messages":[{"role":"user","content":"go"}]}`)), w)
+	require.NoError(t, err)
+	ctl.configureCompletion(req, sw, "")
+	_, _, err = ctl.handleChat(context.Background(), req, &auth.User{}, &auth.ClientInfo{Version: "2.1.0"}, sw, nil, 0, 0, 0, time.Now())
+	sw.Close()
+	require.NoError(t, err)
+	for _, frame := range strings.Split(w.Body.String(), "\n\n") {
+		if strings.Contains(frame, "Hello world") {
+			require.Contains(t, frame, `"id":"1"`)
+			return
+		}
+	}
+	t.Fatal(w.Body.String())
 }

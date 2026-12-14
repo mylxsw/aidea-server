@@ -67,11 +67,41 @@ func (s replayScope) save(ctx context.Context, id string, state nativeReplay) (s
 	return ref, s.put(ctx, ref, state)
 }
 
-func (s replayScope) put(ctx context.Context, ref string, state nativeReplay) error {
-	for _, b := range state.Blocks {
-		if b.Type == "thinking" && (b.Thinking == nil || *b.Thinking == "" || b.Signature == "") {
-			return errors.New("incomplete native thinking block")
+func (state nativeReplay) validate() error {
+	if len(state.Blocks) == 0 {
+		if state.Signature == "" {
+			return invalidRequest("empty tool replay data")
 		}
+		return nil
+	}
+	for _, b := range state.Blocks {
+		switch b.Type {
+		case "thinking":
+			if b.Thinking == nil || b.Signature == "" {
+				return invalidRequest("incomplete native thinking block")
+			}
+		case "redacted_thinking":
+			if b.Data == "" {
+				return invalidRequest("missing redacted thinking data")
+			}
+		case "tool_use":
+			if b.ID == "" {
+				return invalidRequest("missing native tool ID")
+			}
+		case "text":
+			if b.Text == "" {
+				return invalidRequest("missing native text")
+			}
+		default:
+			return invalidRequest("unknown native replay block")
+		}
+	}
+	return nil
+}
+
+func (s replayScope) put(ctx context.Context, ref string, state nativeReplay) error {
+	if err := state.validate(); err != nil {
+		return err
 	}
 	data, err := json.Marshal(state)
 	if err != nil || len(data) > maxReplaySize {
@@ -138,9 +168,12 @@ func (req *Request) RestoreTools(ctx context.Context) error {
 				if total > maxReplayPerRequest {
 					return invalidRequest("tool replay metadata too large")
 				}
-				if len(data) > maxReplaySize || json.Unmarshal(data, &state) != nil || (len(state.Blocks) == 0 && state.Signature == "") {
+				if len(data) > maxReplaySize || json.Unmarshal(data, &state) != nil {
 					return invalidRequest("invalid tool replay data")
 				}
+			}
+			if err := state.validate(); err != nil {
+				return err
 			}
 			states[call.ID] = state
 			if len(state.Blocks) == 0 {
@@ -155,9 +188,6 @@ func (req *Request) RestoreTools(ctx context.Context) error {
 			for _, b := range state.Blocks {
 				switch b.Type {
 				case "thinking":
-					if b.Thinking == nil || *b.Thinking == "" || b.Signature == "" {
-						return invalidRequest("missing Claude thinking data")
-					}
 					thinking.WriteString(*b.Thinking)
 				case "text":
 					text.WriteString(b.Text)

@@ -226,6 +226,10 @@ func (chat *AnthropicChat) ChatStream(ctx context.Context, req Request) (<-chan 
 		var ref string
 		standard := req.OpenAIProtocol || req.AgentRequest()
 		for event := range stream {
+			// V2 allocates a frame ID for every response, including empty ones.
+			if !standard && event.Error == nil && event.Type != "content_block_delta" && event.Type != "message_delta" {
+				continue
+			}
 			r := Response{Text: event.Text(), ReasoningContent: event.Thinking(), StreamEnd: event.Type == "message_stop"}
 			if standard && event.Block != nil {
 				r.Text += event.Block.Text
@@ -335,9 +339,6 @@ func (p *claudeReplay) start(b anthropic.MessageContent) {
 		p.signature.WriteString(b.Signature)
 	case "text":
 		p.content.WriteString(b.Text)
-	case "redacted_thinking":
-	default:
-		return
 	}
 	p.blocks = append(p.blocks, b)
 }
@@ -366,12 +367,12 @@ func (p *claudeReplay) add(e anthropic.MessageStreamResponse) {
 	}
 	b := &p.blocks[len(p.blocks)-1]
 	if typ == "thinking" {
-		if b.Thinking == nil {
-			b.Thinking = new(string)
+		if d.Type == "thinking_delta" {
+			p.content.WriteString(d.Thinking)
+			text := p.content.String()
+			b.Thinking = &text
 		}
-		p.content.WriteString(d.Thinking)
 		p.signature.WriteString(d.Signature)
-		*b.Thinking = p.content.String()
 		b.Signature = p.signature.String()
 	} else {
 		p.content.WriteString(d.Text)

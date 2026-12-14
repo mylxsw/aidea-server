@@ -2,10 +2,12 @@ package openai
 
 import (
 	"context"
+	"errors"
+	"io"
+
 	"github.com/mylxsw/aidea-server/pkg/ai/control"
 	"github.com/mylxsw/asteria/log"
 	"github.com/sashabaranov/go-openai"
-	"io"
 )
 
 type Client interface {
@@ -18,12 +20,17 @@ type Client interface {
 	QuickAsk(ctx context.Context, prompt string, question string, maxTokenCount int) (string, error)
 }
 
+var errNoClient = errors.New("no OpenAI client configured")
+
 type ClientImpl struct {
 	main   Client
 	backup Client
 }
 
 func (proxy *ClientImpl) CreateChatCompletion(ctx context.Context, request openai.ChatCompletionRequest) (response openai.ChatCompletionResponse, err error) {
+	if proxy.main == nil && proxy.backup == nil {
+		return response, errNoClient
+	}
 	ctl := control.FromContext(ctx)
 	if ctl.PreferBackup && proxy.backup != nil {
 		return proxy.backup.CreateChatCompletion(ctx, request)
@@ -48,6 +55,9 @@ func (proxy *ClientImpl) CreateChatCompletion(ctx context.Context, request opena
 }
 
 func (proxy *ClientImpl) CreateChatCompletionStream(ctx context.Context, request openai.ChatCompletionRequest) (stream *openai.ChatCompletionStream, err error) {
+	if proxy.main == nil && proxy.backup == nil {
+		return nil, errNoClient
+	}
 	ctl := control.FromContext(ctx)
 	if ctl.PreferBackup && proxy.backup != nil {
 		return proxy.backup.CreateChatCompletionStream(ctx, request)
@@ -72,6 +82,9 @@ func (proxy *ClientImpl) CreateChatCompletionStream(ctx context.Context, request
 }
 
 func (proxy *ClientImpl) ChatStream(ctx context.Context, request openai.ChatCompletionRequest) (<-chan ChatStreamResponse, error) {
+	if proxy.main == nil && proxy.backup == nil {
+		return nil, errNoClient
+	}
 	ctl := control.FromContext(ctx)
 	if ctl.PreferBackup && proxy.backup != nil {
 		return proxy.backup.ChatStream(ctx, request)

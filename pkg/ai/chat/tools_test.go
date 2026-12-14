@@ -401,3 +401,28 @@ func TestAgentCloneMultipart(t *testing.T) {
 	require.Zero(t, wire.MaxTokens)
 	require.Equal(t, 42, wire.MaxCompletionTokens)
 }
+
+func TestAgentGeminiReverseResults(t *testing.T) {
+	req := agentRequest(t)
+	parts := []google.MessagePart{
+		{FunctionCall: &google.FunctionCall{Name: "lookup", Args: json.RawMessage(`{"key":"A"}`)}},
+		{FunctionCall: &google.FunctionCall{Name: "lookup", Args: json.RawMessage(`{"key":"B"}`)}},
+	}
+	response := req.geminiResponse(context.Background(), google.Response{Candidates: []google.Candidate{{Content: google.Message{Parts: parts}}}}, nil)
+	calls := response.ToolCalls
+	require.Len(t, calls, 2)
+	require.NotEqual(t, calls[0].ID, calls[1].ID)
+	req.Messages = Messages{req.Messages[0], {Role: "assistant", ToolCalls: calls},
+		{Role: "tool", ToolCallID: calls[1].ID, Content: "B"},
+		{Role: "tool", ToolCallID: calls[0].ID, Content: "A"}}
+	native, err := NewGoogleChat(nil).initRequest(req)
+	require.NoError(t, err)
+	results := native.Contents[2].Parts
+	require.Len(t, results, 2)
+	for i, key := range []string{"A", "B"} {
+		r := results[i].FunctionResponse
+		require.Empty(t, r.ID)
+		require.Equal(t, "lookup", r.Name)
+		require.JSONEq(t, fmt.Sprintf(`{"result":"%s"}`, key), string(r.Response))
+	}
+}

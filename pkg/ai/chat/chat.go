@@ -402,16 +402,18 @@ func (req Request) ResolveCalFeeModel(conf *config.Config) string {
 }
 
 type Response struct {
-	StreamEnd        bool       `json:"-"`
-	ToolCalls        []ToolCall `json:"tool_calls,omitempty"`
-	Usage            *Usage     `json:"usage,omitempty"`
-	Error            string     `json:"error,omitempty"`
-	ErrorCode        string     `json:"error_code,omitempty"`
-	Text             string     `json:"text,omitempty"`
-	FinishReason     string     `json:"finish_reason,omitempty"`
-	InputTokens      int        `json:"input_tokens,omitempty"`
-	OutputTokens     int        `json:"output_tokens,omitempty"`
-	ReasoningContent string     `json:"reasoning_content,omitempty"`
+	PromptReported     bool       `json:"-"`
+	CompletionReported bool       `json:"-"`
+	StreamEnd          bool       `json:"-"`
+	ToolCalls          []ToolCall `json:"tool_calls,omitempty"`
+	Usage              *Usage     `json:"usage,omitempty"`
+	Error              string     `json:"error,omitempty"`
+	ErrorCode          string     `json:"error_code,omitempty"`
+	Text               string     `json:"text,omitempty"`
+	FinishReason       string     `json:"finish_reason,omitempty"`
+	InputTokens        int        `json:"input_tokens,omitempty"`
+	OutputTokens       int        `json:"output_tokens,omitempty"`
+	ReasoningContent   string     `json:"reasoning_content,omitempty"`
 }
 
 type Chat interface {

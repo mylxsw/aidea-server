@@ -51,6 +51,42 @@ func (ctl *OpenAIController) configureCompletion(req *chat.Request, sw *streamwr
 	}
 }
 
+// Providers may report cumulative input and output counters separately.
+func mergeUsage(result *chat.Response, part chat.Response) {
+	if part.InputTokens > 0 {
+		result.InputTokens = part.InputTokens
+	}
+	if part.OutputTokens > 0 {
+		result.OutputTokens = part.OutputTokens
+	}
+	if u := part.Usage; u != nil {
+		if result.Usage == nil {
+			result.Usage = &chat.Usage{}
+		}
+		if part.PromptReported || u.PromptTokens > 0 {
+			result.PromptReported = true
+			result.InputTokens = u.PromptTokens
+		}
+		if part.CompletionReported || u.CompletionTokens > 0 {
+			result.CompletionReported = true
+			result.OutputTokens = u.CompletionTokens
+		}
+		if u.TotalTokens > 0 {
+			result.Usage.TotalTokens = u.TotalTokens
+		}
+		if u.PromptTokensDetails != nil {
+			result.Usage.PromptTokensDetails = u.PromptTokensDetails
+		}
+		if u.CompletionTokensDetails != nil {
+			result.Usage.CompletionTokensDetails = u.CompletionTokensDetails
+		}
+	}
+	if result.Usage != nil {
+		result.Usage.PromptTokens = result.InputTokens
+		result.Usage.CompletionTokens = result.OutputTokens
+	}
+}
+
 func completionUsage(req *chat.Request, r chat.Response) *chat.Usage {
 	u := chat.Usage{PromptTokens: r.InputTokens, CompletionTokens: r.OutputTokens}
 	if r.Usage != nil {
@@ -58,8 +94,8 @@ func completionUsage(req *chat.Request, r chat.Response) *chat.Usage {
 	}
 	// Some providers send only one counter. Prefer a reported split, then
 	// derive the missing side from the total before using a local estimate.
-	if u.PromptTokens == 0 {
-		if u.TotalTokens >= u.CompletionTokens && u.CompletionTokens > 0 {
+	if !r.PromptReported && u.PromptTokens == 0 {
+		if u.TotalTokens > 0 && u.TotalTokens >= u.CompletionTokens && (r.CompletionReported || u.CompletionTokens > 0) {
 			u.PromptTokens = u.TotalTokens - u.CompletionTokens
 		} else {
 			u.PromptTokens, _ = req.InputTokenCount()
@@ -68,7 +104,7 @@ func completionUsage(req *chat.Request, r chat.Response) *chat.Usage {
 			}
 		}
 	}
-	if u.CompletionTokens == 0 {
+	if !r.CompletionReported && u.CompletionTokens == 0 {
 		if u.TotalTokens > 0 && u.TotalTokens >= u.PromptTokens {
 			u.CompletionTokens = u.TotalTokens - u.PromptTokens
 		} else {
@@ -173,6 +209,8 @@ func forwardCompletion(ctx context.Context, client chat.Chat, req *chat.Request,
 		return *r, sw.WriteStream(event)
 	}
 
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	stream, err := client.ChatStream(ctx, upstream)
 	if err != nil {
 		return chat.Response{}, err
@@ -212,22 +250,22 @@ func forwardCompletion(ctx context.Context, client chat.Chat, req *chat.Request,
 		if part.ErrorCode != "" || part.Error != "" {
 			return result, errors.New("upstream stream failed")
 		}
-		if part.InputTokens > 0 {
-			result.InputTokens = part.InputTokens
+		hasDelta := part.Text != "" || part.ReasoningContent != "" || len(part.ToolCalls) > 0
+		hasUsage := part.Usage != nil || part.InputTokens > 0 || part.OutputTokens > 0
+		trailer := !hasDelta && part.FinishReason == "" && (part.StreamEnd || hasUsage)
+		if result.StreamEnd || (result.FinishReason != "" && !trailer) {
+			return result, errors.New("unexpected data after upstream finish")
 		}
-		if part.OutputTokens > 0 {
-			result.OutputTokens = part.OutputTokens
-		}
-		if part.Usage != nil {
-			result.Usage = part.Usage
-		}
-		if part.StreamEnd {
-			result.StreamEnd = true
-		}
-		if part.FinishReason != "" {
+		switch part.FinishReason {
+		case "":
+		case "stop", "length", "tool_calls", "content_filter", "function_call":
 			result.FinishReason = part.FinishReason
+		default:
+			return result, errors.New("invalid upstream finish reason")
 		}
-		if part.Text == "" && part.ReasoningContent == "" && len(part.ToolCalls) == 0 {
+		mergeUsage(&result, part)
+		result.StreamEnd = part.StreamEnd
+		if !hasDelta {
 			continue
 		}
 
@@ -247,17 +285,14 @@ func forwardCompletion(ctx context.Context, client chat.Chat, req *chat.Request,
 			return result, err
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return result, err
+	}
 	if err := validAnswer(result); err != nil {
 		return result, err
 	}
-	switch result.FinishReason {
-	case "stop", "length", "tool_calls", "content_filter", "function_call":
-	case "":
-		if !result.StreamEnd {
-			return result, io.ErrUnexpectedEOF
-		}
-	default:
-		return result, errors.New("invalid upstream finish reason")
+	if result.FinishReason == "" && !result.StreamEnd {
+		return result, io.ErrUnexpectedEOF
 	}
 	reason := finishReason(result)
 	event.Choices = []completionChoice{{Delta: &completionDelta{}, FinishReason: &reason}}

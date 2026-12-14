@@ -2,6 +2,7 @@ package chat
 
 import (
 	"context"
+	"errors"
 	"strings"
 
 	openai2 "github.com/mylxsw/aidea-server/pkg/ai/openai"
@@ -181,20 +182,37 @@ func completeStream(ctx context.Context, req openai.ChatCompletionRequest, mode 
 		return nil, err
 	}
 	req.Stream = true
+	if mode != standardReasoning {
+		ctx = openai2.LegacyStreamContext(ctx)
+	}
 	stream, err := send(ctx, req)
 	if err != nil {
 		return nil, completionError(err)
 	}
+	if stream == nil {
+		return nil, errors.New("missing OpenAI response stream")
+	}
 	out := make(chan Response)
 	go func() {
 		defer close(out)
-		for data := range stream {
+		for {
+			var data openai2.ChatStreamResponse
+			var ok bool
+			select {
+			case <-ctx.Done():
+				return
+			case data, ok = <-stream:
+				if !ok {
+					return
+				}
+			}
 			if data.Done && mode != standardReasoning {
 				continue
 			}
 			r := Response{Error: data.ErrorMessage, ErrorCode: data.Code, StreamEnd: data.Done}
 			if chunk := data.ChatResponse; chunk != nil {
 				r.setUsage(chunk.Usage)
+				r.PromptReported, r.CompletionReported = data.PromptReported, data.CompletionReported
 				for _, choice := range chunk.Choices {
 					d := choice.Delta
 					// V2 consumed exactly one vendor-specific field, or none.

@@ -93,28 +93,25 @@ func (chat *GoogleChat) initRequest(req Request) (*google.Request, error) {
 		contextMessages = append(finalSystemMessages, contextMessages...)
 	}
 
-	names := map[string]string{}
+	// ValidateTools guarantees a contiguous set of unique results. Gemini
+	// matches calls without native IDs by position, even for identical names.
+	var calls []ToolCall
+	var results map[string]json.RawMessage
 	for _, msg := range contextMessages {
 		if msg.Role == "tool" {
-			name := msg.Name
-			if name == "" {
-				name = names[msg.ToolCallID]
-			}
-			if name == "" {
-				return nil, fmt.Errorf("missing function name for tool result")
-			}
 			text := msg.textContent()
 			data := json.RawMessage(strings.TrimSpace(text))
 			if len(data) == 0 || data[0] != '{' || !json.Valid(data) {
 				data, _ = json.Marshal(map[string]string{"result": text})
 			}
-			id, _ := geminiID(msg.ToolCallID)
-			part := google.MessagePart{FunctionResponse: &google.FunctionResponse{ID: id, Name: name, Response: data}}
-			n := len(googleReq.Contents)
-			if n > 0 && googleReq.Contents[n-1].Role == google.RoleUser {
-				googleReq.Contents[n-1].Parts = append(googleReq.Contents[n-1].Parts, part)
-			} else {
-				googleReq.Contents = append(googleReq.Contents, google.Message{Role: google.RoleUser, Parts: []google.MessagePart{part}})
+			results[msg.ToolCallID] = data
+			if len(results) == len(calls) {
+				parts := make([]google.MessagePart, 0, len(calls))
+				for _, call := range calls {
+					id, _ := geminiID(call.ID)
+					parts = append(parts, google.MessagePart{FunctionResponse: &google.FunctionResponse{ID: id, Name: call.Function.Name, Response: results[call.ID]}})
+				}
+				googleReq.Contents = append(googleReq.Contents, google.Message{Role: google.RoleUser, Parts: parts})
 			}
 			continue
 		}
@@ -157,8 +154,14 @@ func (chat *GoogleChat) initRequest(req Request) (*google.Request, error) {
 			}
 		}
 
-		for _, c := range msg.ToolCalls {
-			names[c.ID] = c.Function.Name
+		calls = msg.ToolCalls
+		if len(calls) > 0 {
+			results = make(map[string]json.RawMessage, len(calls))
+		}
+		for _, c := range calls {
+			if c.Function.Name == "" {
+				return nil, fmt.Errorf("missing function name for tool call")
+			}
 			args, err := toolArguments(c)
 			if err != nil {
 				return nil, err

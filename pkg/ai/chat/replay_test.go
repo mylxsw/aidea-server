@@ -30,7 +30,7 @@ func TestAgentThinkingReplay(t *testing.T) {
 			return
 		}
 		if !q.Stream {
-			fmt.Fprintf(w, `{"content":[{"type":"thinking","thinking":"first","signature":"%s"},{"type":"text","text":"checking"},{"type":"redacted_thinking","data":"opaque"},{"type":"thinking","thinking":"second","signature":"s2"},{"type":"tool_use","id":"x","name":"lookup","input":{}},{"type":"thinking","thinking":"tail","signature":"s3"}],"stop_reason":"tool_use"}`, sig)
+			fmt.Fprintf(w, `{"content":[{"type":"thinking","thinking":"first","signature":"%s"},{"type":"text","text":"checking"},{"type":"redacted_thinking","data":"opaque"},{"type":"thinking","thinking":"second","signature":"s2"},{"type":"tool_use","id":"x","name":"lookup","input":{}},{"type":"thinking","thinking":"tail","signature":"s3"},{"type":"thinking","thinking":"","signature":"hidden"}],"stop_reason":"tool_use"}`, sig)
 			return
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -57,6 +57,10 @@ data: {"type":"content_block_start","index":4,"content_block":{"type":"tool_use"
 data: {"type":"content_block_stop","index":4}
 
 data: {"type":"content_block_start","index":5,"content_block":{"type":"thinking","thinking":"tail","signature":"s3"}}
+
+data: {"type":"content_block_start","index":6,"content_block":{"type":"thinking","thinking":""}}
+
+data: {"type":"content_block_delta","index":6,"delta":{"type":"signature_delta","signature":"hidden"}}
 
 data: {"type":"message_stop"}
 
@@ -108,7 +112,10 @@ data: {"type":"message_stop"}
 			native, err := NewAnthropicChat(nil).initRequest(req)
 			require.NoError(t, err)
 			blocks := native.Messages[1].Content
-			require.Len(t, blocks, 6)
+			require.Len(t, blocks, 7)
+			require.NotNil(t, blocks[6].Thinking)
+			require.Empty(t, *blocks[6].Thinking)
+			require.Equal(t, "hidden", blocks[6].Signature)
 			require.Equal(t, "tail", *blocks[5].Thinking)
 			require.Equal(t, "s3", blocks[5].Signature)
 			require.Equal(t, "first", *blocks[0].Thinking)
@@ -247,4 +254,35 @@ func TestAgentReplayRedis(t *testing.T) {
 	req.BindReplay(1, db)
 	require.NoError(t, db.Del(ctx, req.replay.key(id)).Err())
 	require.ErrorIs(t, req.RestoreTools(ctx), ErrInvalidRequest)
+	for _, block := range []anthropic.MessageContent{
+		{Type: "thinking", Signature: "sig"},
+		{Type: "thinking", Thinking: new(string)},
+		{Type: "redacted_thinking"},
+		{Type: "unknown"},
+		{Type: "text"},
+		{Type: "tool_use"},
+	} {
+		corrupt := nativeReplay{Blocks: []anthropic.MessageContent{block, {Type: "tool_use", ID: "x"}}}
+		require.ErrorIs(t, req.replay.put(ctx, id, corrupt), ErrInvalidRequest)
+		raw, err := json.Marshal(corrupt)
+		require.NoError(t, err)
+		require.NoError(t, db.Set(ctx, req.replay.key(id), raw, replayTTL).Err())
+		require.ErrorIs(t, req.RestoreTools(ctx), ErrInvalidRequest)
+	}
+}
+
+func TestAgentCancelIdleStream(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stream, err := completeStream(ctx, openai.ChatCompletionRequest{}, standardReasoning, func(context.Context, openai.ChatCompletionRequest) (<-chan oai.ChatStreamResponse, error) {
+		return make(chan oai.ChatStreamResponse), nil
+	})
+	require.NoError(t, err)
+	cancel()
+	select {
+	case _, ok := <-stream:
+		require.False(t, ok)
+	case <-time.After(time.Second):
+		t.Fatal("idle stream did not close on cancellation")
+	}
 }

@@ -2,6 +2,7 @@ package openai
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -136,6 +137,9 @@ func (client *realClientImpl) client(model string) *openai.Client {
 }
 
 func (client *realClientImpl) CreateChatCompletion(ctx context.Context, request openai.ChatCompletionRequest) (response openai.ChatCompletionResponse, err error) {
+	if len(client.clients) == 0 {
+		return response, errNoClient
+	}
 	if log.DebugEnabled() {
 		log.F(log.M{"model": request.Model}).Debug("create chat completion")
 	}
@@ -143,6 +147,9 @@ func (client *realClientImpl) CreateChatCompletion(ctx context.Context, request 
 }
 
 func (client *realClientImpl) CreateChatCompletionStream(ctx context.Context, request openai.ChatCompletionRequest) (stream *openai.ChatCompletionStream, err error) {
+	if len(client.clients) == 0 {
+		return nil, errNoClient
+	}
 	if log.DebugEnabled() {
 		log.F(log.M{"model": request.Model}).Debug("create chat completion stream")
 	}
@@ -151,10 +158,67 @@ func (client *realClientImpl) CreateChatCompletionStream(ctx context.Context, re
 }
 
 type ChatStreamResponse struct {
-	Done         bool   `json:"-"`
-	Code         string `json:"code,omitempty"`
-	ErrorMessage string `json:"error_message,omitempty"`
-	ChatResponse *openai.ChatCompletionStreamResponse
+	PromptReported     bool   `json:"-"`
+	CompletionReported bool   `json:"-"`
+	Done               bool   `json:"-"`
+	Code               string `json:"code,omitempty"`
+	ErrorMessage       string `json:"error_message,omitempty"`
+	ChatResponse       *openai.ChatCompletionStreamResponse
+}
+
+type legacyStreamKey struct{}
+
+// V2 providers historically closed the connection without a DONE marker.
+func LegacyStreamContext(ctx context.Context) context.Context {
+	return context.WithValue(ctx, legacyStreamKey{}, true)
+}
+
+// Recv drops unknown fields and the SDK only recognizes errors at the
+// beginning of the JSON object. Decode the envelope before forwarding it.
+func readChunk(stream *openai.ChatCompletionStream, finished bool) (ChatStreamResponse, error) {
+	var frame struct {
+		openai.ChatCompletionStreamResponse
+		Error *json.RawMessage `json:"error"`
+		// The SDK uses ints, which lose the distinction between zero and absent.
+		Usage *struct {
+			openai.Usage
+			Prompt     *int `json:"prompt_tokens"`
+			Completion *int `json:"completion_tokens"`
+		} `json:"usage"`
+	}
+	raw, err := stream.RecvRaw()
+	if err != nil {
+		return ChatStreamResponse{}, err
+	}
+	if err = json.Unmarshal(raw, &frame); err != nil {
+		return ChatStreamResponse{}, err
+	}
+	if frame.Error != nil {
+		return ChatStreamResponse{}, errors.New("upstream stream error")
+	}
+	if finished && (len(frame.Choices) != 0 || frame.Usage == nil) {
+		return ChatStreamResponse{}, errors.New("unexpected chunk after finish")
+	}
+	for _, choice := range frame.Choices {
+		switch choice.FinishReason {
+		case "", "stop", "length", "tool_calls", "content_filter", "function_call":
+		default:
+			return ChatStreamResponse{}, errors.New("invalid upstream finish reason")
+		}
+	}
+	chunk := ChatStreamResponse{ChatResponse: &frame.ChatCompletionStreamResponse}
+	if u := frame.Usage; u != nil {
+		chunk.ChatResponse.Usage = &u.Usage
+		if u.Prompt != nil {
+			chunk.PromptReported = true
+			u.PromptTokens = *u.Prompt
+		}
+		if u.Completion != nil {
+			chunk.CompletionReported = true
+			u.CompletionTokens = *u.Completion
+		}
+	}
+	return chunk, nil
 }
 
 func (client *realClientImpl) ChatStream(ctx context.Context, request openai.ChatCompletionRequest) (<-chan ChatStreamResponse, error) {
@@ -175,7 +239,10 @@ func (client *realClientImpl) ChatStream(ctx context.Context, request openai.Cha
 
 		finished := false
 		for {
-			response, err := stream.Recv()
+			response, err := readChunk(stream, finished)
+			if errors.Is(err, io.EOF) && !end.done && ctx.Value(legacyStreamKey{}) == nil {
+				err = io.ErrUnexpectedEOF
+			}
 			if errors.Is(err, io.EOF) {
 				if !finished && end.done {
 					select {
@@ -194,7 +261,7 @@ func (client *realClientImpl) ChatStream(ctx context.Context, request openai.Cha
 				return
 			}
 
-			for _, choice := range response.Choices {
+			for _, choice := range response.ChatResponse.Choices {
 				if choice.FinishReason != "" {
 					finished = true
 				}
@@ -202,7 +269,7 @@ func (client *realClientImpl) ChatStream(ctx context.Context, request openai.Cha
 			select {
 			case <-ctx.Done():
 				return
-			case res <- ChatStreamResponse{ChatResponse: &response}:
+			case res <- response:
 			}
 		}
 	}()
