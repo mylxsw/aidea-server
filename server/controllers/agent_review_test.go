@@ -28,10 +28,28 @@ func TestAgentUpstreamTermination(t *testing.T) {
 	const done = "data: [DONE]\n\n"
 	complete := fmt.Sprintf(call, `,"arguments":"{}"`)
 	partial := fmt.Sprintf(call, `,"arguments":"{"`)
+	const finish = `{"index":0,"delta":{},"finish_reason":"tool_calls"}`
+	const second = `{"index":1,"id":"late","type":"function","function":{"name":"lookup","arguments":"{}"}}`
+	const late = `{"index":0,"delta":{"tool_calls":[` + second + `]}}`
+	const parallel = `{"index":0,"delta":{"tool_calls":[{"index":0,"id":"x","type":"function","function":{"name":"lookup","arguments":"{}"}},` + second + `]}}`
+	frame := func(choices ...string) string {
+		return `data: {"choices":[` + strings.Join(choices, ",") + `]}` + "\n\n"
+	}
 	for _, tc := range []struct {
 		name, body string
 		ok         bool
 	}{
+		{"initial error after id", `data: {"id":"same","error":{"message":"stream failed","code":502}}` + "\n\n" + done, false},
+		{"initial bad then valid finish", strings.Replace(stop, "tool_calls", "error", 1) + stop + done, false},
+		{"initial finish then tool", stop + complete + done, false},
+		{"initial duplicate finish", stop + stop + done, false},
+		{"initial role then EOF", frame(`{"index":0,"delta":{"role":"assistant"}}`), false},
+		{"initial finish without calls", stop + done, false},
+		{"same frame finish then tool", complete + frame(finish, late) + done, false},
+		{"same frame duplicate finish", complete + frame(finish, finish) + done, false},
+		{"same frame different candidates", frame(`{"index":0,"delta":{"content":"discard-me"}}`, strings.Replace(late, `"index":0`, `"index":1`, 1)) + done, false},
+		{"unexpected candidate", complete + frame(strings.Replace(late, `"index":0`, `"index":1`, 1)) + stop + done, false},
+		{"parallel calls", frame(parallel) + stop + done, true},
 		{"id only", fmt.Sprintf(call, ""), false},
 		{"unfinished object", partial, false},
 		{"invalid despite finish", partial + stop + done, false},
@@ -51,6 +69,11 @@ func TestAgentUpstreamTermination(t *testing.T) {
 		{"zero usage", complete + stop + `data: {"choices":[],"usage":{"prompt_tokens":0,"completion_tokens":0}}
 
 ` + done, true},
+		{"stale total", complete + stop + `data: {"choices":[],"usage":{"prompt_tokens":987,"total_tokens":987}}
+
+data: {"choices":[],"usage":{"completion_tokens":43}}
+
+` + done, true},
 		{"split usage", complete + stop + `data: {"choices":[],"usage":{"prompt_tokens":987}}
 
 data: {"choices":[],"usage":{"completion_tokens":43}}
@@ -61,8 +84,12 @@ data: {"choices":[],"usage":{"completion_tokens":43}}
 		t.Run(tc.name, func(t *testing.T) {
 			var attempts atomic.Int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				attempts.Add(1)
 				w.Header().Set("Content-Type", "text/event-stream")
+				// A retry would mask the first failure with a successful tool turn.
+				if attempts.Add(1) > 1 {
+					fmt.Fprint(w, complete+stop+done)
+					return
+				}
 				fmt.Fprint(w, tc.body)
 			}))
 			defer srv.Close()
@@ -84,12 +111,19 @@ data: {"choices":[],"usage":{"completion_tokens":43}}
 				require.Contains(t, body, `"prompt_tokens":0`)
 				require.Contains(t, body, `"completion_tokens":0`)
 			}
-			if tc.name == "split usage" {
+			if tc.name == "parallel calls" {
+				require.Len(t, result.ToolCalls, 2)
+				require.Equal(t, "late", result.ToolCalls[1].ID)
+			}
+			if tc.name == "split usage" || tc.name == "stale total" {
+				require.Equal(t, 1030, result.Usage.TotalTokens)
 				require.Contains(t, body, `"prompt_tokens":987`)
 				require.Contains(t, body, `"completion_tokens":43`)
 				require.Contains(t, body, `"total_tokens":1030`)
 			}
 			if !tc.ok {
+				require.NotContains(t, body, "discard-me")
+				require.NotContains(t, body, `"id":"late"`)
 				require.Empty(t, result)
 				require.Contains(t, body, `"type":"server_error"`)
 				require.NotContains(t, body, `"finish_reason":"stop"`)
@@ -298,4 +332,56 @@ data: {"type":"message_stop"}
 		}
 	}
 	t.Fatal(w.Body.String())
+}
+
+func TestAgentRetryBeforeStream(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+	}{
+		{"empty response", http.StatusOK},
+		{"open failed", http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var attempts atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				if attempts.Add(1) == 1 {
+					w.WriteHeader(tc.status)
+					if tc.status == http.StatusOK {
+						fmt.Fprint(w, "data: [DONE]\n\n")
+					}
+					return
+				}
+				fmt.Fprint(w, `data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}
+
+data: [DONE]
+
+`)
+			}))
+			defer srv.Close()
+			ctl := OpenAIController{chat: chat.NewOpenAIChat(openai.NewCompatibleClient(srv.URL, "test"))}
+			sw, req, w := agentWriter(t, `{"model":"m","stream":true,"reasoning_effort":"low","messages":[{"role":"user","content":"go"}]}`)
+			result, _, err, abort := ctl.chatWithRetry(context.Background(), req, &auth.UserOptional{User: &auth.User{}}, nil, sw, nil, 0, time.Now(), 0, 1)
+			sw.Close()
+			require.NoError(t, err)
+			require.False(t, abort, w.Body.String())
+			require.EqualValues(t, 2, attempts.Load())
+			require.Equal(t, "ok", result.Text)
+		})
+	}
+}
+
+func TestAgentUsageRevisions(t *testing.T) {
+	var result chat.Response
+	mergeUsage(&result, chat.Response{Usage: &chat.Usage{CompletionTokens: 43, TotalTokens: 43}})
+	mergeUsage(&result, chat.Response{Usage: &chat.Usage{CompletionTokens: 44}})
+	require.Zero(t, result.Usage.TotalTokens)
+	mergeUsage(&result, chat.Response{Usage: &chat.Usage{PromptTokens: 987, TotalTokens: 987}})
+	require.Equal(t, 1031, result.Usage.TotalTokens)
+	mergeUsage(&result, chat.Response{CompletionReported: true, Usage: &chat.Usage{}})
+	require.Equal(t, 987, result.Usage.TotalTokens)
+	require.Zero(t, result.OutputTokens)
+	mergeUsage(&result, chat.Response{Usage: &chat.Usage{TotalTokens: 42}})
+	require.Equal(t, 987, result.Usage.TotalTokens)
 }

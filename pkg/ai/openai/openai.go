@@ -166,6 +166,20 @@ type ChatStreamResponse struct {
 	ChatResponse       *openai.ChatCompletionStreamResponse
 }
 
+var ErrUnexpectedChoices = errors.New("expected a single upstream choice at index zero")
+
+// A frame can carry usage without choices. Parallel calls belong in one
+// delta, never in separate choices, even when both claim index zero.
+func SingleStreamChoice(choices []openai.ChatCompletionStreamChoice) (*openai.ChatCompletionStreamChoice, error) {
+	if len(choices) == 0 {
+		return nil, nil
+	}
+	if len(choices) != 1 || choices[0].Index != 0 {
+		return nil, ErrUnexpectedChoices
+	}
+	return &choices[0], nil
+}
+
 type legacyStreamKey struct{}
 
 // V2 providers historically closed the connection without a DONE marker.
@@ -199,7 +213,11 @@ func readChunk(stream *openai.ChatCompletionStream, finished bool) (ChatStreamRe
 	if finished && (len(frame.Choices) != 0 || frame.Usage == nil) {
 		return ChatStreamResponse{}, errors.New("unexpected chunk after finish")
 	}
-	for _, choice := range frame.Choices {
+	choice, err := SingleStreamChoice(frame.Choices)
+	if err != nil {
+		return ChatStreamResponse{}, err
+	}
+	if choice != nil {
 		switch choice.FinishReason {
 		case "", "stop", "length", "tool_calls", "content_filter", "function_call":
 		default:
@@ -261,10 +279,8 @@ func (client *realClientImpl) ChatStream(ctx context.Context, request openai.Cha
 				return
 			}
 
-			for _, choice := range response.ChatResponse.Choices {
-				if choice.FinishReason != "" {
-					finished = true
-				}
+			if choices := response.ChatResponse.Choices; len(choices) == 1 && choices[0].FinishReason != "" {
+				finished = true
 			}
 			select {
 			case <-ctx.Done():

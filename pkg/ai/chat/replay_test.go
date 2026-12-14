@@ -286,3 +286,87 @@ func TestAgentCancelIdleStream(t *testing.T) {
 		t.Fatal("idle stream did not close on cancellation")
 	}
 }
+
+func TestAgentClaudeThinkingDeltaPresence(t *testing.T) {
+	for _, tc := range []struct {
+		name, field string
+		valid       bool
+	}{
+		{"missing", "", false},
+		{"null", `,"thinking":null`, false},
+		{"explicit empty", `,"thinking":""`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprintf(w, `data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking"}}
+
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta"%s}}
+
+data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"s1"}}
+
+data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"x","name":"lookup","input":{}}}
+
+data: {"type":"content_block_stop","index":1}
+
+data: {"type":"message_stop"}
+
+`, tc.field)
+			}))
+			defer srv.Close()
+			ctx := context.Background()
+			req := agentRequest(t)
+			first := req.Clone()
+			first.Messages = first.Messages[:1]
+			adapter := NewAnthropicChat(anthropic.New(srv.URL, "test", srv.Client()))
+			stream, err := adapter.ChatStream(ctx, first)
+			require.NoError(t, err)
+			var last Response
+			var id string
+			for part := range stream {
+				if len(part.ToolCalls) > 0 && part.ToolCalls[0].ID != "" {
+					id = part.ToolCalls[0].ID
+				}
+				last = part
+			}
+			require.Contains(t, id, replayMarker)
+			req.Messages[1].ToolCalls[0].ID = id
+			req.Messages[2].ToolCallID = id
+			if !tc.valid {
+				require.Equal(t, "replay_error", last.ErrorCode)
+				require.False(t, last.StreamEnd)
+				require.ErrorIs(t, req.RestoreTools(ctx), ErrInvalidRequest)
+				return
+			}
+			require.True(t, last.StreamEnd)
+			require.NoError(t, req.RestoreTools(ctx))
+			block := req.restored[id].Blocks[0]
+			require.NotNil(t, block.Thinking)
+			require.Empty(t, *block.Thinking)
+			require.Equal(t, "s1", block.Signature)
+		})
+	}
+}
+
+func TestAgentSingleCandidate(t *testing.T) {
+	for _, indexes := range [][]int{{0, 0}, {0, 1}, {1}} {
+		var data openai.ChatCompletionResponse
+		var chunk openai.ChatCompletionStreamResponse
+		for _, idx := range indexes {
+			data.Choices = append(data.Choices, openai.ChatCompletionChoice{Index: idx})
+			chunk.Choices = append(chunk.Choices, openai.ChatCompletionStreamChoice{Index: idx})
+		}
+		_, err := complete(context.Background(), openai.ChatCompletionRequest{}, func(context.Context, openai.ChatCompletionRequest) (openai.ChatCompletionResponse, error) {
+			return data, nil
+		})
+		require.ErrorIs(t, err, oai.ErrUnexpectedChoices)
+		stream, err := completeStream(context.Background(), openai.ChatCompletionRequest{}, standardReasoning, func(context.Context, openai.ChatCompletionRequest) (<-chan oai.ChatStreamResponse, error) {
+			ch := make(chan oai.ChatStreamResponse, 1)
+			ch <- oai.ChatStreamResponse{ChatResponse: &chunk}
+			close(ch)
+			return ch, nil
+		})
+		require.NoError(t, err)
+		require.Equal(t, "INVALID_CHOICES", (<-stream).ErrorCode)
+	}
+}

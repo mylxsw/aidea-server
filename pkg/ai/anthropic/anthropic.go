@@ -263,22 +263,22 @@ func (res MessageStreamResponse) Text() string {
 }
 
 func (res MessageStreamResponse) Thinking() string {
-	if res.Delta != nil {
-		return res.Delta.Thinking
+	if res.Delta != nil && res.Delta.Thinking != nil {
+		return *res.Delta.Thinking
 	}
 
 	return ""
 }
 
 type MessageDelta struct {
-	PartialJSON  string `json:"partial_json,omitempty"`
-	Signature    string `json:"signature,omitempty"`
-	Type         string `json:"type,omitempty"`
-	Text         string `json:"text,omitempty"`
-	Thinking     string `json:"thinking,omitempty"`
-	StopReason   string `json:"stop_reason,omitempty"`
-	StopSequence string `json:"stop_sequence,omitempty"`
-	Usage        *Usage `json:"usage,omitempty"`
+	PartialJSON  string  `json:"partial_json,omitempty"`
+	Signature    string  `json:"signature,omitempty"`
+	Type         string  `json:"type,omitempty"`
+	Text         string  `json:"text,omitempty"`
+	Thinking     *string `json:"thinking,omitempty"`
+	StopReason   string  `json:"stop_reason,omitempty"`
+	StopSequence string  `json:"stop_sequence,omitempty"`
+	Usage        *Usage  `json:"usage,omitempty"`
 }
 
 func (ai *Anthropic) ChatStream(ctx context.Context, req MessageRequest) (<-chan MessageStreamResponse, error) {

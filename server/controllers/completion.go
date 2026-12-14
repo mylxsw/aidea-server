@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/mylxsw/aidea-server/pkg/ai/chat"
+	openaiHelper "github.com/mylxsw/aidea-server/pkg/ai/openai"
 	"github.com/mylxsw/aidea-server/pkg/ai/streamwriter"
 	"github.com/mylxsw/aidea-server/pkg/misc"
 )
@@ -53,24 +54,35 @@ func (ctl *OpenAIController) configureCompletion(req *chat.Request, sw *streamwr
 
 // Providers may report cumulative input and output counters separately.
 func mergeUsage(result *chat.Response, part chat.Response) {
-	if part.InputTokens > 0 {
-		result.InputTokens = part.InputTokens
-	}
-	if part.OutputTokens > 0 {
-		result.OutputTokens = part.OutputTokens
-	}
-	if u := part.Usage; u != nil {
+	u := part.Usage
+	if u != nil {
 		if result.Usage == nil {
 			result.Usage = &chat.Usage{}
 		}
 		if part.PromptReported || u.PromptTokens > 0 {
-			result.PromptReported = true
-			result.InputTokens = u.PromptTokens
+			part.InputTokens = u.PromptTokens
 		}
 		if part.CompletionReported || u.CompletionTokens > 0 {
-			result.CompletionReported = true
-			result.OutputTokens = u.CompletionTokens
+			part.OutputTokens = u.CompletionTokens
 		}
+	}
+	prompt := part.PromptReported || part.InputTokens > 0
+	completion := part.CompletionReported || part.OutputTokens > 0
+	if prompt {
+		result.InputTokens, result.PromptReported = part.InputTokens, true
+	}
+	if completion {
+		result.OutputTokens, result.CompletionReported = part.OutputTokens, true
+	}
+	if result.Usage == nil {
+		return
+	}
+
+	// A total from an earlier frame no longer describes the updated split.
+	if prompt || completion {
+		result.Usage.TotalTokens = 0
+	}
+	if u != nil {
 		if u.TotalTokens > 0 {
 			result.Usage.TotalTokens = u.TotalTokens
 		}
@@ -81,9 +93,10 @@ func mergeUsage(result *chat.Response, part chat.Response) {
 			result.Usage.CompletionTokensDetails = u.CompletionTokensDetails
 		}
 	}
-	if result.Usage != nil {
-		result.Usage.PromptTokens = result.InputTokens
-		result.Usage.CompletionTokens = result.OutputTokens
+	result.Usage.PromptTokens = result.InputTokens
+	result.Usage.CompletionTokens = result.OutputTokens
+	if result.PromptReported && result.CompletionReported {
+		result.Usage.TotalTokens = result.InputTokens + result.OutputTokens
 	}
 }
 
@@ -111,7 +124,7 @@ func completionUsage(req *chat.Request, r chat.Response) *chat.Usage {
 			u.CompletionTokens, _ = chat.MessageTokenCount(chat.Messages{assistantMessage(r)}, req.Model)
 		}
 	}
-	if u.TotalTokens == 0 {
+	if u.TotalTokens == 0 || ((r.PromptReported || u.PromptTokens > 0) && (r.CompletionReported || u.CompletionTokens > 0)) {
 		u.TotalTokens = u.PromptTokens + u.CompletionTokens
 	}
 	return &u
@@ -133,7 +146,10 @@ func finishReason(r chat.Response) string {
 
 func validAnswer(r chat.Response) error {
 	if len(r.ToolCalls) == 0 {
-		if r.FinishReason == "tool_calls" || (strings.TrimSpace(r.Text) == "" && r.FinishReason != "content_filter") {
+		if r.FinishReason == "tool_calls" {
+			return errors.New("upstream finished without tool calls")
+		}
+		if strings.TrimSpace(r.Text) == "" && r.FinishReason != "content_filter" {
 			return ErrChatResponseEmpty
 		}
 		return nil
@@ -189,13 +205,23 @@ func mergeToolDelta(result *chat.Response, fragments map[int]*toolFragments, cal
 	return nil
 }
 
+// Retry only failures starting a request and genuinely empty replies.
+// A protocol failure after opening the stream is terminal, even before
+// the first visible delta.
+func completionStartError(err error) error {
+	if errors.Is(err, chat.ErrInvalidRequest) || errors.Is(err, chat.ErrContentFilter) || errors.Is(err, openaiHelper.ErrUnexpectedChoices) {
+		return err
+	}
+	return errors.Join(ErrChatShouldRetry, err)
+}
+
 func forwardCompletion(ctx context.Context, client chat.Chat, req *chat.Request, sw *streamwriter.StreamWriter) (chat.Response, error) {
 	event := completion{ID: "chatcmpl-" + misc.ShortUUID(), Created: time.Now().Unix(), Model: req.Model, Object: "chat.completion"}
 	upstream := req.Clone().Purification()
 	if !req.Stream {
 		r, err := client.Chat(ctx, upstream)
 		if err != nil {
-			return chat.Response{}, err
+			return chat.Response{}, completionStartError(err)
 		}
 		if r == nil {
 			return chat.Response{}, ErrChatResponseEmpty
@@ -213,13 +239,13 @@ func forwardCompletion(ctx context.Context, client chat.Chat, req *chat.Request,
 	defer cancel()
 	stream, err := client.ChatStream(ctx, upstream)
 	if err != nil {
-		return chat.Response{}, err
+		return chat.Response{}, completionStartError(err)
 	}
 	event.Object = "chat.completion.chunk"
 	var result chat.Response
 	fragments := map[int]*toolFragments{}
 	var text, reasoning strings.Builder
-	var sent, completed bool
+	var received, sent, completed bool
 	defer func() {
 		if sent && !completed {
 			sw.Abort()
@@ -240,6 +266,7 @@ func forwardCompletion(ctx context.Context, client chat.Chat, req *chat.Request,
 		if !ok {
 			break
 		}
+		received = true
 		if !timer.Stop() {
 			select {
 			case <-timer.C:
@@ -288,11 +315,11 @@ func forwardCompletion(ctx context.Context, client chat.Chat, req *chat.Request,
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
+	if received && result.FinishReason == "" && !result.StreamEnd {
+		return result, io.ErrUnexpectedEOF
+	}
 	if err := validAnswer(result); err != nil {
 		return result, err
-	}
-	if result.FinishReason == "" && !result.StreamEnd {
-		return result, io.ErrUnexpectedEOF
 	}
 	reason := finishReason(result)
 	event.Choices = []completionChoice{{Delta: &completionDelta{}, FinishReason: &reason}}

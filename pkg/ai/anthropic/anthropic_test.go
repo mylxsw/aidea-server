@@ -67,7 +67,7 @@ func TestAnthropic_ChatStream(t *testing.T) {
 		case "text_delta":
 			result += res.Delta.Text
 		case "thinking_delta":
-			thinking += res.Delta.Thinking
+			thinking += res.Thinking()
 		}
 	}
 

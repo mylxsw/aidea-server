@@ -367,8 +367,8 @@ func (p *claudeReplay) add(e anthropic.MessageStreamResponse) {
 	}
 	b := &p.blocks[len(p.blocks)-1]
 	if typ == "thinking" {
-		if d.Type == "thinking_delta" {
-			p.content.WriteString(d.Thinking)
+		if d.Type == "thinking_delta" && d.Thinking != nil {
+			p.content.WriteString(*d.Thinking)
 			text := p.content.String()
 			b.Thinking = &text
 		}

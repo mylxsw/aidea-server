@@ -152,7 +152,11 @@ func complete(ctx context.Context, req openai.ChatCompletionRequest, send comple
 	}
 	r := &Response{}
 	r.setUsage(&data.Usage)
-	for _, choice := range data.Choices {
+	if len(data.Choices) > 0 {
+		if len(data.Choices) != 1 || data.Choices[0].Index != 0 {
+			return nil, openai2.ErrUnexpectedChoices
+		}
+		choice := data.Choices[0]
 		m := choice.Message
 		r.appendChoice(m.Content, m.ReasoningContent, m.Reasoning, m.ToolCalls, choice.FinishReason)
 	}
@@ -213,7 +217,10 @@ func completeStream(ctx context.Context, req openai.ChatCompletionRequest, mode 
 			if chunk := data.ChatResponse; chunk != nil {
 				r.setUsage(chunk.Usage)
 				r.PromptReported, r.CompletionReported = data.PromptReported, data.CompletionReported
-				for _, choice := range chunk.Choices {
+				choice, err := openai2.SingleStreamChoice(chunk.Choices)
+				if err != nil {
+					r = Response{ErrorCode: "INVALID_CHOICES", Error: err.Error()}
+				} else if choice != nil {
 					d := choice.Delta
 					// V2 consumed exactly one vendor-specific field, or none.
 					if mode != legacyDeepSeek && mode != standardReasoning {

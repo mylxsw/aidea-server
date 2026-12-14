@@ -691,7 +691,8 @@ func (ctl *OpenAIController) handleChat(
 				return chat.Response{}, ThinkingProcess{}, ErrChatResponseHasSent
 			}
 			// Once a delta is visible, a retry could execute the same tool twice.
-			if !hasOutput(r) && retryTimes < maxRetryTimes && time.Since(startTime) < 60*time.Second && chatCtx.Err() == nil {
+			retryable := errors.Is(err, ErrChatResponseEmpty) || errors.Is(err, ErrChatShouldRetry)
+			if retryable && !hasOutput(r) && retryTimes < maxRetryTimes && time.Since(startTime) < 60*time.Second && chatCtx.Err() == nil {
 				return chat.Response{}, ThinkingProcess{}, ErrChatShouldRetry
 			}
 			ctl.makeChatQuestionFailed(ctx, questionID, err)
