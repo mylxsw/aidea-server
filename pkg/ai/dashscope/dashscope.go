@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/mylxsw/aidea-server/pkg/ai/openai"
 	"github.com/mylxsw/go-utils/ternary"
 )
 
@@ -365,4 +366,11 @@ func (ds *DashScope) ImageTaskStatus(ctx context.Context, taskID string) (*Image
 
 func (ds *DashScope) apiKeyLoadBalanced() string {
 	return ds.apiKeys[rand.Intn(len(ds.apiKeys))]
+}
+
+func (ds *DashScope) CompatibleClient() (openai.Client, error) {
+	if len(ds.apiKeys) == 0 {
+		return nil, fmt.Errorf("missing DashScope API key")
+	}
+	return openai.NewCompatibleClient(ds.serviceURL+"/compatible-mode/v1", ds.apiKeyLoadBalanced()), nil
 }

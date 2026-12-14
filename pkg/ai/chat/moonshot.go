@@ -2,12 +2,11 @@ package chat
 
 import (
 	"context"
+	"strings"
+
 	"github.com/mylxsw/aidea-server/pkg/ai/moonshot"
 	oai "github.com/mylxsw/aidea-server/pkg/ai/openai"
-	"github.com/mylxsw/asteria/log"
-	"github.com/mylxsw/go-utils/array"
 	"github.com/sashabaranov/go-openai"
-	"strings"
 )
 
 type MoonshotChat struct {
@@ -21,6 +20,10 @@ func NewMoonshotChat(oai *moonshot.Moonshot) *MoonshotChat {
 func (chat *MoonshotChat) initRequest(req Request) (*openai.ChatCompletionRequest, error) {
 	req.Model = strings.TrimPrefix(req.Model, "moonshot:")
 
+	if req.AgentRequest() || req.OpenAIProtocol {
+		r := completionRequest(req)
+		return &r, nil
+	}
 	var systemMessages []openai.ChatCompletionMessage
 	var contextMessages []openai.ChatCompletionMessage
 
@@ -57,93 +60,20 @@ func (chat *MoonshotChat) initRequest(req Request) (*openai.ChatCompletionReques
 }
 
 func (chat *MoonshotChat) Chat(ctx context.Context, req Request) (*Response, error) {
-	openaiReq, err := chat.initRequest(req)
+	r, err := chat.initRequest(req)
 	if err != nil {
 		return nil, err
 	}
-
-	res, err := chat.oai.Chat(ctx, *openaiReq)
-	if err != nil {
-		if strings.Contains(err.Error(), "content management policy") {
-			log.With(err).Errorf("违反 Azure OpenAI 内容管理策略")
-			return nil, ErrContentFilter
-		}
-
-		return nil, err
-	}
-
-	return &Response{
-		Text: array.Reduce(
-			res.Choices,
-			func(carry string, item openai.ChatCompletionChoice) string {
-				return carry + "\n" + item.Message.Content
-			},
-			"",
-		),
-		InputTokens:  res.Usage.PromptTokens,
-		OutputTokens: res.Usage.CompletionTokens,
-	}, nil
+	return complete(ctx, *r, chat.oai.Chat)
 }
 
 func (chat *MoonshotChat) ChatStream(ctx context.Context, req Request) (<-chan Response, error) {
-	openaiReq, err := chat.initRequest(req)
+	req.Stream = true
+	r, err := chat.initRequest(req)
 	if err != nil {
 		return nil, err
 	}
-
-	openaiReq.Stream = true
-
-	stream, err := chat.oai.ChatStream(ctx, *openaiReq)
-	if err != nil {
-		if strings.Contains(err.Error(), "content management policy") {
-			log.WithFields(log.Fields{
-				"error":   err,
-				"message": req.assembleMessage(),
-				"model":   req.Model,
-				"room_id": req.RoomID,
-			}).Errorf("违反 Azure OpenAI 内容管理策略")
-			return nil, ErrContentFilter
-		}
-
-		return nil, err
-	}
-
-	res := make(chan Response)
-	go func() {
-		defer close(res)
-
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case data, ok := <-stream:
-				if !ok {
-					return
-				}
-
-				if data.Code != "" {
-					res <- Response{
-						Error:     data.ErrorMessage,
-						ErrorCode: data.Code,
-					}
-					return
-				}
-
-				res <- Response{
-					Text: array.Reduce(
-						data.ChatResponse.Choices,
-						func(carry string, item openai.ChatCompletionStreamChoice) string {
-							return carry + item.Delta.Content
-						},
-						"",
-					),
-				}
-			}
-		}
-
-	}()
-
-	return res, nil
+	return completeStream(ctx, *r, chat.oai.ChatStream)
 }
 
 func (chat *MoonshotChat) MaxContextLength(model string) int {

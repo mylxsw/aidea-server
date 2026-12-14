@@ -20,6 +20,7 @@ type StreamWriter struct {
 
 	once      sync.Once
 	sseInited bool
+	jsonMode  bool
 	debug     bool
 
 	onClosedSync sync.Once
@@ -162,11 +163,20 @@ func (sw *StreamWriter) initSSE() {
 	})
 }
 
+// SetJSONMode selects a single HTTP JSON response instead of an SSE stream.
+func (sw *StreamWriter) SetJSONMode() { sw.jsonMode = sw.ws == nil }
+
 func (sw *StreamWriter) WriteErrorStream(err error, statusCode int) error {
+	if sw.jsonMode {
+		return sw.writeJSON(NewErrorWithCodeResponse(err, statusCode), statusCode)
+	}
 	return sw.WriteStream(NewErrorWithCodeResponse(err, statusCode))
 }
 
 func (sw *StreamWriter) WriteStream(payload any) error {
+	if sw.jsonMode {
+		return sw.writeJSON(payload, http.StatusOK)
+	}
 	var data []byte
 
 	if str, ok := payload.(string); ok {
@@ -209,9 +219,10 @@ func (sw *StreamWriter) wrapRawResponse(w http.ResponseWriter, cb func()) {
 	cb()
 }
 
-func (sw *StreamWriter) writeJSON(payload any, statusCode int) {
+func (sw *StreamWriter) writeJSON(payload any, statusCode int) (err error) {
 	sw.wrapRawResponse(sw.w, func() {
-		data, err := json.Marshal(payload)
+		var data []byte
+		data, err = json.Marshal(payload)
 		if err != nil {
 			sw.w.WriteHeader(http.StatusInternalServerError)
 			sw.w.Write(ErrorResponse{Error: err.Error()}.ToJSON())
@@ -220,8 +231,9 @@ func (sw *StreamWriter) writeJSON(payload any, statusCode int) {
 
 		sw.w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		sw.w.WriteHeader(statusCode)
-		misc.NoError2(sw.w.Write(data))
+		_, err = sw.w.Write(data)
 	})
+	return err
 }
 
 type ErrorResponse struct {

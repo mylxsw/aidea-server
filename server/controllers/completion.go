@@ -1,0 +1,216 @@
+package controllers
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"time"
+
+	"github.com/mylxsw/aidea-server/pkg/ai/chat"
+	"github.com/mylxsw/aidea-server/pkg/ai/streamwriter"
+	"github.com/mylxsw/aidea-server/pkg/misc"
+)
+
+// Keep the V2 control stream separate. A completion has one stable ID and
+// finish chunk, followed by an optional usage-only chunk and StreamWriter's DONE.
+type completion struct {
+	ID      string             `json:"id"`
+	Object  string             `json:"object"`
+	Created int64              `json:"created"`
+	Model   string             `json:"model"`
+	Choices []completionChoice `json:"choices"`
+	Usage   *chat.Usage        `json:"usage,omitempty"`
+}
+
+type completionChoice struct {
+	Index        int              `json:"index"`
+	Delta        *completionDelta `json:"delta,omitempty"`
+	Message      *chat.Message    `json:"message,omitempty"`
+	FinishReason *string          `json:"finish_reason"`
+}
+
+type completionDelta struct {
+	Role      string          `json:"role,omitempty"`
+	Content   string          `json:"content,omitempty"`
+	Reasoning string          `json:"reasoning_content,omitempty"`
+	Calls     []chat.ToolCall `json:"tool_calls,omitempty"`
+}
+
+// The explicit header also covers tool-free V3 turns where the request
+// would otherwise be indistinguishable from the legacy app protocol.
+func (ctl *OpenAIController) configureCompletion(req *chat.Request, sw *streamwriter.StreamWriter, protocol string) {
+	req.OpenAIProtocol = ctl.apiMode || req.AgentRequest() || protocol == "openai"
+	if req.OpenAIProtocol && !req.Stream {
+		sw.SetJSONMode()
+	}
+}
+
+func completionUsage(req *chat.Request, r chat.Response) *chat.Usage {
+	u := chat.Usage{PromptTokens: r.InputTokens, CompletionTokens: r.OutputTokens}
+	if r.Usage != nil {
+		u = *r.Usage
+	}
+	if u.PromptTokens == 0 && u.CompletionTokens == 0 && u.TotalTokens == 0 {
+		u.PromptTokens, _ = req.InputTokenCount()
+		u.CompletionTokens, _ = chat.MessageTokenCount(chat.Messages{assistantMessage(r)}, req.Model)
+	}
+	if u.TotalTokens == 0 {
+		u.TotalTokens = u.PromptTokens + u.CompletionTokens
+	}
+	return &u
+}
+
+func assistantMessage(r chat.Response) chat.Message {
+	return chat.Message{Role: "assistant", Content: r.Text, ReasoningContent: r.ReasoningContent, ToolCalls: r.ToolCalls}
+}
+
+func finishReason(r chat.Response) string {
+	if r.FinishReason != "" {
+		return r.FinishReason
+	}
+	if len(r.ToolCalls) > 0 {
+		return "tool_calls"
+	}
+	return "stop"
+}
+
+func hasOutput(r chat.Response) bool {
+	return r.Text != "" || len(r.ToolCalls) > 0 || r.ReasoningContent != "" || r.FinishReason == "content_filter"
+}
+
+// Accumulate arguments linearly for billing, without buffering the client stream.
+type toolFragments struct {
+	name, arguments strings.Builder
+}
+
+func mergeToolDelta(result *chat.Response, fragments map[int]*toolFragments, calls []chat.ToolCall) error {
+	for i := range calls {
+		call := &calls[i]
+		if call.Index == nil {
+			idx := i
+			call.Index = &idx
+		}
+		idx := *call.Index
+		if idx < 0 || idx > len(result.ToolCalls) {
+			return errors.New("invalid upstream tool index")
+		}
+		if idx == len(result.ToolCalls) {
+			result.ToolCalls = append(result.ToolCalls, chat.ToolCall{})
+			fragments[idx] = &toolFragments{}
+		}
+		full := &result.ToolCalls[idx]
+		if call.ID != "" {
+			full.ID = call.ID
+		}
+		if call.Type != "" {
+			full.Type = call.Type
+		}
+		f := fragments[idx]
+		f.name.WriteString(call.Function.Name)
+		f.arguments.WriteString(call.Function.Arguments)
+		full.Function.Name = f.name.String()
+		full.Function.Arguments = f.arguments.String()
+	}
+	return nil
+}
+
+func forwardCompletion(ctx context.Context, client chat.Chat, req *chat.Request, sw *streamwriter.StreamWriter) (chat.Response, error) {
+	event := completion{ID: "chatcmpl-" + misc.ShortUUID(), Created: time.Now().Unix(), Model: req.Model, Object: "chat.completion"}
+	upstream := req.Clone().Purification()
+	if !req.Stream {
+		r, err := client.Chat(ctx, upstream)
+		if err != nil {
+			return chat.Response{}, err
+		}
+		if r == nil || !hasOutput(*r) {
+			return chat.Response{}, ErrChatResponseEmpty
+		}
+		reason, msg := finishReason(*r), assistantMessage(*r)
+		event.Choices = []completionChoice{{Message: &msg, FinishReason: &reason}}
+		event.Usage = completionUsage(req, *r)
+		return *r, sw.WriteStream(event)
+	}
+
+	stream, err := client.ChatStream(ctx, upstream)
+	if err != nil {
+		return chat.Response{}, err
+	}
+	event.Object = "chat.completion.chunk"
+	var result chat.Response
+	fragments := map[int]*toolFragments{}
+	var text, reasoning strings.Builder
+	var sent bool
+	timer := time.NewTimer(600 * time.Second)
+	defer timer.Stop()
+	for {
+		var part chat.Response
+		var ok bool
+		select {
+		case <-ctx.Done():
+			return result, ctx.Err()
+		case <-timer.C:
+			return result, ErrChatResponseGapTimeout
+		case part, ok = <-stream:
+		}
+		if !ok {
+			break
+		}
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer.Reset(60 * time.Second)
+		if part.ErrorCode != "" || part.Error != "" {
+			return result, errors.New("upstream stream failed")
+		}
+		if part.InputTokens > 0 {
+			result.InputTokens = part.InputTokens
+		}
+		if part.OutputTokens > 0 {
+			result.OutputTokens = part.OutputTokens
+		}
+		if part.Usage != nil {
+			result.Usage = part.Usage
+		}
+		if part.FinishReason != "" {
+			result.FinishReason = part.FinishReason
+		}
+		if part.Text == "" && part.ReasoningContent == "" && len(part.ToolCalls) == 0 {
+			continue
+		}
+
+		text.WriteString(part.Text)
+		reasoning.WriteString(part.ReasoningContent)
+		result.Text, result.ReasoningContent = text.String(), reasoning.String()
+		if err := mergeToolDelta(&result, fragments, part.ToolCalls); err != nil {
+			return result, err
+		}
+		delta := completionDelta{Content: part.Text, Reasoning: part.ReasoningContent, Calls: part.ToolCalls}
+		if !sent {
+			delta.Role = "assistant"
+			sent = true
+		}
+		event.Choices = []completionChoice{{Delta: &delta}}
+		if err := sw.WriteStream(event); err != nil {
+			return result, err
+		}
+	}
+	if !hasOutput(result) {
+		return result, ErrChatResponseEmpty
+	}
+	reason := finishReason(result)
+	event.Choices = []completionChoice{{Delta: &completionDelta{}, FinishReason: &reason}}
+	if err := sw.WriteStream(event); err != nil {
+		return result, err
+	}
+	if result.Usage != nil || result.InputTokens > 0 || result.OutputTokens > 0 || (req.StreamOptions != nil && req.StreamOptions.IncludeUsage) {
+		event.Choices = []completionChoice{}
+		event.Usage = completionUsage(req, result)
+		if err := sw.WriteStream(event); err != nil {
+			return result, err
+		}
+	}
+	return result, nil
+}

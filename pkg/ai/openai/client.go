@@ -38,8 +38,8 @@ func (proxy *ClientImpl) CreateChatCompletion(ctx context.Context, request opena
 
 	if proxy.backup != nil {
 		log.WithFields(log.Fields{
-			"request": request,
-			"error":   err.Error(),
+			"model": request.Model,
+			"error": err,
 		}).Warningf("use control openai client")
 		return proxy.backup.CreateChatCompletion(ctx, request)
 	}
@@ -62,8 +62,8 @@ func (proxy *ClientImpl) CreateChatCompletionStream(ctx context.Context, request
 
 	if proxy.backup != nil {
 		log.WithFields(log.Fields{
-			"request": request,
-			"error":   err.Error(),
+			"model": request.Model,
+			"error": err,
 		}).Warningf("use control openai client")
 		return proxy.backup.CreateChatCompletionStream(ctx, request)
 	}
@@ -89,8 +89,8 @@ func (proxy *ClientImpl) ChatStream(ctx context.Context, request openai.ChatComp
 
 	if proxy.backup != nil {
 		log.WithFields(log.Fields{
-			"request": request,
-			"error":   err.Error(),
+			"model": request.Model,
+			"error": err,
 		}).Warningf("use control openai client")
 		return proxy.backup.ChatStream(ctx, request)
 	}

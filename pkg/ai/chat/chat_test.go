@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/mylxsw/aidea-server/pkg/ai/dashscope"
 	"github.com/mylxsw/asteria/log"
 	"github.com/mylxsw/go-utils/assert"
 )
@@ -91,13 +92,13 @@ func TestDashscopeChat_InitRequest(t *testing.T) {
 
 		res := client.initRequest(Request{Messages: messages})
 		assert.Equal(t, "假如你是鲁迅，请使用批判性，略带讽刺的语言来回答我的问题，语言要风趣，幽默，略带调侃", res.Input.Prompt)
-		assert.Equal(t, 5, len(res.Input.History))
-
-		for i, msg := range res.Input.History {
-			log.With(msg).Debugf("history #%d", i)
-		}
-
-		assert.Equal(t, 5, len(res.Input.History))
+		// Fix collapses the two identical user messages before pairing the history.
+		assert.Equal(t, []dashscope.ChatHistory{
+			{User: messages[0].Content, Bot: "好的"},
+			{User: messages[1].Content, Bot: "嗯，我需要一点时间来思考一下"},
+			{User: messages[2].Content, Bot: "嗯，我需要一点时间来思考一下"},
+			{User: messages[3].Content, Bot: messages[5].Content},
+		}, res.Input.History)
 
 		log.Debug("=====================================")
 	}

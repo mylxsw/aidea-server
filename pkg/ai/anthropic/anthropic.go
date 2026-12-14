@@ -6,10 +6,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/mylxsw/go-utils/array"
 	"io"
 	"net/http"
 	"strings"
+
+	"github.com/mylxsw/go-utils/array"
 )
 
 type Anthropic struct {
@@ -41,7 +42,21 @@ func New(serverURL, apiKey string, client *http.Client) *Anthropic {
 	return &Anthropic{apiKey: apiKey, serverURL: serverURL, client: client}
 }
 
+type Tool struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	InputSchema any    `json:"input_schema"`
+}
+
+type ToolChoice struct {
+	Type            string `json:"type"`
+	Name            string `json:"name,omitempty"`
+	DisableParallel bool   `json:"disable_parallel_tool_use,omitempty"`
+}
+
 type MessageRequest struct {
+	Tools      []Tool      `json:"tools,omitempty"`
+	ToolChoice *ToolChoice `json:"tool_choice,omitempty"`
 	// Model The model that will complete your prompt.
 	Model Model `json:"model"`
 	// Messages The messages that you want Claude to complete.
@@ -93,8 +108,14 @@ func NewTextMessage(role string, text string) Message {
 }
 
 type MessageContent struct {
-	// Type The type of the message, support "text", "image"
-	Type string `json:"type"`
+	ID        string          `json:"id,omitempty"`
+	Name      string          `json:"name,omitempty"`
+	Input     json.RawMessage `json:"input,omitempty"`
+	ToolUseID string          `json:"tool_use_id,omitempty"`
+	Content   *string         `json:"content,omitempty"`
+	Thinking  *string         `json:"thinking,omitempty"`
+	Signature string          `json:"signature,omitempty"`
+	Type      string          `json:"type"`
 	// Text The text of the message. Required if type is "text".
 	Text string `json:"text,omitempty"`
 	// Source The source of the image. Required if type is "image".
@@ -171,10 +192,7 @@ type Usage struct {
 	OutputTokens int `json:"output_tokens,omitempty"`
 }
 
-type MessageResponseContent struct {
-	Type string `json:"type,omitempty"`
-	Text string `json:"text,omitempty"`
-}
+type MessageResponseContent = MessageContent
 
 func (ai *Anthropic) Chat(ctx context.Context, req MessageRequest) (*MessageResponse, error) {
 	req.Stream = false
@@ -217,6 +235,9 @@ func (ai *Anthropic) Chat(ctx context.Context, req MessageRequest) (*MessageResp
 }
 
 type MessageStreamResponse struct {
+	Message *MessageResponse `json:"message,omitempty"`
+	Block   *MessageContent  `json:"content_block,omitempty"`
+	Usage   *Usage           `json:"usage,omitempty"`
 	// Type Each event will use an SSE event name (e.g. event: message_stop), and include the matching event type in its data.
 	// Each stream uses the following event flow:
 	// - message_start: contains a Message object with empty content.
@@ -249,6 +270,8 @@ func (res MessageStreamResponse) Thinking() string {
 }
 
 type MessageDelta struct {
+	PartialJSON  string `json:"partial_json,omitempty"`
+	Signature    string `json:"signature,omitempty"`
 	Type         string `json:"type,omitempty"`
 	Text         string `json:"text,omitempty"`
 	Thinking     string `json:"thinking,omitempty"`
@@ -317,12 +340,12 @@ func (ai *Anthropic) ChatStream(ctx context.Context, req MessageRequest) (<-chan
 				continue
 			}
 
-			if !strings.HasPrefix(dataStr, "data: ") {
+			if !strings.HasPrefix(dataStr, "data:") {
 				continue
 			}
 
 			var chatResponse MessageStreamResponse
-			if err := json.Unmarshal([]byte(dataStr[6:]), &chatResponse); err != nil {
+			if err := json.Unmarshal([]byte(dataStr[5:]), &chatResponse); err != nil {
 				select {
 				case <-ctx.Done():
 				case res <- MessageStreamResponse{Error: &ResponseError{Type: "decode_error", Message: fmt.Sprintf("decode response failed: %v", err)}}:
@@ -334,12 +357,16 @@ func (ai *Anthropic) ChatStream(ctx context.Context, req MessageRequest) (<-chan
 				return
 			}
 
-			if array.In(chatResponse.Type, []string{"content_block_delta", "message_delta"}) && chatResponse.Delta != nil {
+			// Legacy SDK consumers access Delta on every successful event.
+			if chatResponse.Delta == nil {
+				chatResponse.Delta = &MessageDelta{}
+			}
+			if chatResponse.Error != nil || array.In(chatResponse.Type, []string{"message_start", "content_block_start", "content_block_stop", "content_block_delta", "message_delta"}) {
 				select {
 				case <-ctx.Done():
 					return
 				case res <- chatResponse:
-					if chatResponse.Delta.StopReason != "" {
+					if chatResponse.Error != nil || chatResponse.Delta.StopReason != "" {
 						return
 					}
 				}

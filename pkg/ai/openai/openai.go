@@ -137,17 +137,17 @@ func (client *realClientImpl) client(model string) *openai.Client {
 
 func (client *realClientImpl) CreateChatCompletion(ctx context.Context, request openai.ChatCompletionRequest) (response openai.ChatCompletionResponse, err error) {
 	if log.DebugEnabled() {
-		log.With(request).Debug("create chat completion")
+		log.F(log.M{"model": request.Model}).Debug("create chat completion")
 	}
-	return client.client(request.Model).CreateChatCompletion(ctx, request)
+	return client.client(request.Model).CreateChatCompletion(toolContext(ctx, request), request)
 }
 
 func (client *realClientImpl) CreateChatCompletionStream(ctx context.Context, request openai.ChatCompletionRequest) (stream *openai.ChatCompletionStream, err error) {
 	if log.DebugEnabled() {
-		log.With(request).Debug("create chat completion stream")
+		log.F(log.M{"model": request.Model}).Debug("create chat completion stream")
 	}
 
-	return client.client(request.Model).CreateChatCompletionStream(ctx, request)
+	return client.client(request.Model).CreateChatCompletionStream(toolContext(ctx, request), request)
 }
 
 type ChatStreamResponse struct {

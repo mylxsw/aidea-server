@@ -6,12 +6,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/mylxsw/aidea-server/pkg/misc"
-	"github.com/mylxsw/aidea-server/pkg/token"
 	"io"
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/mylxsw/aidea-server/pkg/ai/openai"
+	"github.com/mylxsw/aidea-server/pkg/misc"
+	"github.com/mylxsw/aidea-server/pkg/token"
 )
 
 // ModelGLM4V 效果不好，暂不启用
@@ -257,4 +259,11 @@ func (ai *ZhipuAI) ChatStream(ctx context.Context, req ChatRequest) (<-chan Chat
 	}()
 
 	return res, nil
+}
+
+func (ai *ZhipuAI) CompatibleClient() (openai.Client, error) {
+	if !strings.Contains(ai.apiKey, ".") {
+		return nil, fmt.Errorf("invalid Zhipu API key")
+	}
+	return openai.NewCompatibleClient("https://open.bigmodel.cn/api/paas/v4", ai.createAuthToken()), nil
 }

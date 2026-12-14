@@ -3,7 +3,7 @@ package chat
 import (
 	"context"
 	"errors"
-	"fmt"
+
 	"github.com/mylxsw/aidea-server/pkg/ai/anthropic"
 	"github.com/mylxsw/aidea-server/pkg/ai/deepseek"
 	"github.com/mylxsw/aidea-server/pkg/ai/google"
@@ -33,6 +33,10 @@ var (
 )
 
 type Message struct {
+	ToolCalls         []ToolCall          `json:"tool_calls,omitempty"`
+	ToolCallID        string              `json:"tool_call_id,omitempty"`
+	Name              string              `json:"name,omitempty"`
+	ReasoningContent  string              `json:"reasoning_content,omitempty"`
 	Role              string              `json:"role"`
 	Content           string              `json:"content"`
 	MultipartContents []*MultipartContent `json:"multipart_content,omitempty"`
@@ -108,11 +112,22 @@ func (ms Messages) ToLogEntry() Messages {
 	ret := make(Messages, len(ms))
 	for i, msg := range ms {
 		mm := Message{
-			Role:    msg.Role,
-			Content: misc.ReduceString(msg.Content, 200),
+			Role:       msg.Role,
+			Content:    misc.ReduceString(msg.Content, 200),
+			Name:       misc.ReduceString(msg.Name, 100),
+			ToolCallID: misc.ReduceString(msg.ToolCallID, 100),
+		}
+		if msg.Role == "tool" {
+			mm.Content = "[tool result]"
+		}
+		for _, call := range msg.ToolCalls {
+			call.ID = misc.ReduceString(call.ID, 100)
+			call.Function.Name = misc.ReduceString(call.Function.Name, 100)
+			call.Function.Arguments = ""
+			mm.ToolCalls = append(mm.ToolCalls, call)
 		}
 
-		if msg.MultipartContents != nil {
+		if msg.Role != "tool" && msg.MultipartContents != nil {
 			mm.MultipartContents = make([]*MultipartContent, len(msg.MultipartContents))
 			for j, part := range msg.MultipartContents {
 				mm.MultipartContents[j] = &MultipartContent{
@@ -152,6 +167,10 @@ func (ms Messages) HasImage() bool {
 // 2. 第一个普通消息必须是用户消息
 // 3. 最后一条消息必须是用户消息
 func (ms Messages) Fix() Messages {
+	// Tool calls and parallel results form an ordered exchange, not alternating text.
+	if len(ms) == 0 || ms.hasTools() {
+		return ms
+	}
 	msgs := ms
 	// 如果最后一条消息不是用户消息，则补充一条用户消息
 	last := msgs[len(msgs)-1]
@@ -200,13 +219,19 @@ func (ms Messages) Fix() Messages {
 
 // Request represents a request structure for chat completion API.
 type Request struct {
-	Stream      bool     `json:"stream,omitempty"`
-	Model       string   `json:"model"`
-	Messages    Messages `json:"messages"`
-	MaxTokens   int      `json:"max_tokens,omitempty"`
-	N           int      `json:"n,omitempty"` // 复用作为 room_id
-	HistoryID   int      `json:"history_id,omitempty"`
-	Temperature float64  `json:"temperature,omitempty"`
+	Tools             []Tool         `json:"tools,omitempty"`
+	ToolChoice        any            `json:"tool_choice,omitempty"`
+	ParallelToolCalls *bool          `json:"parallel_tool_calls,omitempty"`
+	ReasoningEffort   string         `json:"reasoning_effort,omitempty"`
+	StreamOptions     *StreamOptions `json:"stream_options,omitempty"`
+	OpenAIProtocol    bool           `json:"-"`
+	Stream            bool           `json:"stream,omitempty"`
+	Model             string         `json:"model"`
+	Messages          Messages       `json:"messages"`
+	MaxTokens         int            `json:"max_tokens,omitempty"`
+	N                 int            `json:"n,omitempty"` // 复用作为 room_id
+	HistoryID         int            `json:"history_id,omitempty"`
+	Temperature       float64        `json:"temperature,omitempty"`
 
 	// 业务定制字段
 	RoomID    int64 `json:"-"`
@@ -222,6 +247,9 @@ type Request struct {
 }
 
 func (req Request) EnableReasoning() bool {
+	if req.ReasoningEffort != "" {
+		return req.ReasoningEffort != "off" && req.ReasoningEffort != "none"
+	}
 	return array.In("reasoning", req.Flags)
 }
 
@@ -229,34 +257,9 @@ func (req Request) EnableSearch() bool {
 	return array.In("search", req.Flags)
 }
 
-func (req Request) Clone() Request {
-	return Request{
-		Stream:      req.Stream,
-		Model:       req.Model,
-		Messages:    array.Map(req.Messages, func(item Message, _ int) Message { return item }),
-		MaxTokens:   req.MaxTokens,
-		N:           req.N,
-		Temperature: req.Temperature,
-		RoomID:      req.RoomID,
-		WebSocket:   req.WebSocket,
-		TempModel:   req.TempModel,
-		Flags:       req.Flags,
-		SearchCount: req.SearchCount,
-	}
-}
-
 func (req Request) Purification() Request {
 	req.Messages = req.Messages.Purification()
 	return req
-}
-
-func (req Request) assembleMessage() string {
-	var msgs []string
-	for _, msg := range req.Messages {
-		msgs = append(msgs, fmt.Sprintf("%s: %s", msg.Role, msg.Content))
-	}
-
-	return strings.Join(msgs, "\n\n")
 }
 
 func (req Request) Init() Request {
@@ -276,12 +279,14 @@ func (req Request) Init() Request {
 	}
 
 	// 过滤掉内容为空的 message
-	req.Messages = array.Filter(req.Messages, func(item Message, _ int) bool { return strings.TrimSpace(item.Content) != "" })
+	req.Messages = array.Filter(req.Messages, func(item Message, _ int) bool {
+		return strings.TrimSpace(item.Content) != "" || len(item.MultipartContents) > 0 || item.Role == "tool" || len(item.ToolCalls) > 0
+	})
 
 	// TODO 临时方案，对于 Google Gemini Pro Vision 模型，有以下特性:
 	// 1. 不支持多轮对话
 	// 2. 请求中必须包含图片
-	if req.Model == google.ModelGeminiProVision && len(req.Messages) > 1 {
+	if req.Model == google.ModelGeminiProVision && !req.Messages.hasTools() && len(req.Messages) > 1 {
 		// 只保留最后一条消息
 		req.Messages = req.Messages[len(req.Messages)-1:]
 	}
@@ -345,13 +350,17 @@ func (req Request) FixContextWindow(chat Chat, maxContextMessageCount int64, max
 		maxTokenCount = modelTokenLimit
 	}
 
+	toolTokens, err := req.toolTokens()
+	if err != nil {
+		return nil, 0, err
+	}
 	messages, inputTokens, err := ReduceMessageContext(
 		ReduceMessageContextUpToContextWindow(
 			array.Filter(req.Messages, func(item Message, _ int) bool { return item.Role != "system" }),
 			int(maxContextMessageCount),
 		),
 		req.Model,
-		maxTokenCount,
+		maxTokenCount-toolTokens,
 	)
 	if err != nil {
 		return nil, 0, errors.New("超过模型最大允许的上下文长度限制，请尝试“新对话”或缩短输入内容长度")
@@ -359,7 +368,7 @@ func (req Request) FixContextWindow(chat Chat, maxContextMessageCount int64, max
 
 	if len(messages) > 0 {
 		for _, msg := range messages {
-			tks, _ := TextTokenCount(msg.Content, req.Model)
+			tks, _ := TextTokenCount(msg.Content+msg.toolContext(), req.Model)
 			if tks > maxTokenPerMessage {
 				return nil, 0, errors.New("单条消息长度超过最大限制，请缩短输入内容长度")
 			}
@@ -379,7 +388,7 @@ func (req Request) FixContextWindow(chat Chat, maxContextMessageCount int64, max
 		return item
 	})
 
-	return &req, int64(inputTokens), nil
+	return &req, int64(inputTokens + toolTokens), nil
 }
 
 func (req Request) ResolveCalFeeModel(conf *config.Config) string {
@@ -387,13 +396,15 @@ func (req Request) ResolveCalFeeModel(conf *config.Config) string {
 }
 
 type Response struct {
-	Error            string `json:"error,omitempty"`
-	ErrorCode        string `json:"error_code,omitempty"`
-	Text             string `json:"text,omitempty"`
-	FinishReason     string `json:"finish_reason,omitempty"`
-	InputTokens      int    `json:"input_tokens,omitempty"`
-	OutputTokens     int    `json:"output_tokens,omitempty"`
-	ReasoningContent string `json:"reasoning_content,omitempty"`
+	ToolCalls        []ToolCall `json:"tool_calls,omitempty"`
+	Usage            *Usage     `json:"usage,omitempty"`
+	Error            string     `json:"error,omitempty"`
+	ErrorCode        string     `json:"error_code,omitempty"`
+	Text             string     `json:"text,omitempty"`
+	FinishReason     string     `json:"finish_reason,omitempty"`
+	InputTokens      int        `json:"input_tokens,omitempty"`
+	OutputTokens     int        `json:"output_tokens,omitempty"`
+	ReasoningContent string     `json:"reasoning_content,omitempty"`
 }
 
 type Chat interface {
@@ -679,5 +690,5 @@ func (ai *Imp) createAnthropicClient(ch *repo.Channel) Chat {
 		client.Transport = ai.proxy.BuildTransport()
 	}
 
-	return NewAnthropicChat(anthropic.New(ch.Server, ch.Secret, &http.Client{}))
+	return NewAnthropicChat(anthropic.New(ch.Server, ch.Secret, client))
 }

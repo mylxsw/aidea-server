@@ -1,8 +1,14 @@
 package openai
 
 import (
-	"github.com/mylxsw/aidea-server/config"
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
 	"net/http"
+
+	"github.com/mylxsw/aidea-server/config"
+	sdk "github.com/sashabaranov/go-openai"
 )
 
 type Config struct {
@@ -70,6 +76,31 @@ type CustomRequestTransport struct {
 }
 
 func (t *CustomRequestTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if indexes, ok := req.Context().Value(emptyResultsKey{}).([]int); ok && req.Body != nil {
+		defer req.Body.Close()
+		var body map[string]json.RawMessage
+		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+			return nil, err
+		}
+		var messages []map[string]json.RawMessage
+		if err := json.Unmarshal(body["messages"], &messages); err != nil {
+			return nil, err
+		}
+		for _, i := range indexes {
+			if i < len(messages) {
+				messages[i]["content"] = json.RawMessage(`""`)
+			}
+		}
+		body["messages"], _ = json.Marshal(messages)
+		raw, err := json.Marshal(body)
+		if err != nil {
+			return nil, err
+		}
+		req = req.Clone(req.Context())
+		req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(raw)), nil }
+		req.Body, _ = req.GetBody()
+		req.ContentLength = int64(len(raw))
+	}
 	for k, v := range t.Header {
 		req.Header.Set(k, v[0])
 	}
@@ -79,4 +110,28 @@ func (t *CustomRequestTransport) RoundTrip(req *http.Request) (*http.Response, e
 
 func NewCustomRequestTransport(origin http.RoundTripper, header http.Header) *CustomRequestTransport {
 	return &CustomRequestTransport{Origin: origin, Header: header}
+}
+
+// The pinned SDK omits empty content, but a tool result must include content
+// even when the tool produced no output. Only those requests need a wire fix.
+type emptyResultsKey struct{}
+
+func toolContext(ctx context.Context, request sdk.ChatCompletionRequest) context.Context {
+	var indexes []int
+	for i, m := range request.Messages {
+		if m.Role == "tool" && m.Content == "" && len(m.MultiContent) == 0 {
+			indexes = append(indexes, i)
+		}
+	}
+	if len(indexes) > 0 {
+		return context.WithValue(ctx, emptyResultsKey{}, indexes)
+	}
+	return ctx
+}
+
+func NewCompatibleClient(baseURL, key string) Client {
+	cfg := sdk.DefaultConfig(key)
+	cfg.BaseURL = baseURL
+	cfg.HTTPClient = &http.Client{Transport: NewCustomRequestTransport(http.DefaultTransport, nil)}
+	return New(nil, []*sdk.Client{sdk.NewClientWithConfig(cfg)})
 }
