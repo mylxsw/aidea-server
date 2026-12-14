@@ -28,12 +28,12 @@ func completionRequest(req Request) openai.ChatCompletionRequest {
 		m := openai.ChatCompletionMessage{
 			Role:             msg.Role,
 			Content:          msg.Content,
-			ToolCallID:       msg.ToolCallID,
+			ToolCallID:       nativeID(msg.ToolCallID),
 			Name:             msg.Name,
 			ReasoningContent: msg.ReasoningContent,
 		}
 		for _, c := range msg.ToolCalls {
-			m.ToolCalls = append(m.ToolCalls, openai.ToolCall{ID: c.ID, Type: c.Type, Function: c.Function})
+			m.ToolCalls = append(m.ToolCalls, openai.ToolCall{ID: nativeID(c.ID), Type: c.Type, Function: c.Function})
 		}
 		if len(msg.MultipartContents) > 0 {
 			m.Content = ""
@@ -128,7 +128,22 @@ func (r *Response) setUsage(u *Usage) {
 
 type completeFunc func(context.Context, openai.ChatCompletionRequest) (openai.ChatCompletionResponse, error)
 
+func checkCompletionTools(req openai.ChatCompletionRequest) error {
+	if len(req.Tools) > 0 || req.ToolChoice != nil {
+		return checkModelTools(req.Model, true)
+	}
+	for _, m := range req.Messages {
+		if m.Role == "tool" || len(m.ToolCalls) > 0 {
+			return checkModelTools(req.Model, true)
+		}
+	}
+	return nil
+}
+
 func complete(ctx context.Context, req openai.ChatCompletionRequest, send completeFunc) (*Response, error) {
+	if err := checkCompletionTools(req); err != nil {
+		return nil, err
+	}
 	req.StreamOptions = nil
 	data, err := send(ctx, req)
 	if err != nil {
@@ -143,9 +158,28 @@ func complete(ctx context.Context, req openai.ChatCompletionRequest, send comple
 	return r, nil
 }
 
+type reasoningMode int
+
+const (
+	legacyText reasoningMode = iota
+	legacyDeepSeek
+	legacyRouter
+	standardReasoning
+)
+
+func (req Request) reasoningMode(legacy reasoningMode) reasoningMode {
+	if req.OpenAIProtocol || req.AgentRequest() {
+		return standardReasoning
+	}
+	return legacy
+}
+
 type streamFunc func(context.Context, openai.ChatCompletionRequest) (<-chan openai2.ChatStreamResponse, error)
 
-func completeStream(ctx context.Context, req openai.ChatCompletionRequest, send streamFunc) (<-chan Response, error) {
+func completeStream(ctx context.Context, req openai.ChatCompletionRequest, mode reasoningMode, send streamFunc) (<-chan Response, error) {
+	if err := checkCompletionTools(req); err != nil {
+		return nil, err
+	}
 	req.Stream = true
 	stream, err := send(ctx, req)
 	if err != nil {
@@ -155,11 +189,21 @@ func completeStream(ctx context.Context, req openai.ChatCompletionRequest, send 
 	go func() {
 		defer close(out)
 		for data := range stream {
-			r := Response{Error: data.ErrorMessage, ErrorCode: data.Code}
+			if data.Done && mode != standardReasoning {
+				continue
+			}
+			r := Response{Error: data.ErrorMessage, ErrorCode: data.Code, StreamEnd: data.Done}
 			if chunk := data.ChatResponse; chunk != nil {
 				r.setUsage(chunk.Usage)
 				for _, choice := range chunk.Choices {
 					d := choice.Delta
+					// V2 consumed exactly one vendor-specific field, or none.
+					if mode != legacyDeepSeek && mode != standardReasoning {
+						d.ReasoningContent = ""
+					}
+					if mode != legacyRouter && mode != standardReasoning {
+						d.Reasoning = ""
+					}
 					r.appendChoice(d.Content, d.ReasoningContent, d.Reasoning, d.ToolCalls, choice.FinishReason)
 				}
 			}
@@ -187,7 +231,7 @@ func (chat *OpenAIChat) Chat(ctx context.Context, req Request) (*Response, error
 
 func (chat *OpenAIChat) ChatStream(ctx context.Context, req Request) (<-chan Response, error) {
 	req.Stream = true
-	return completeStream(ctx, chat.initRequest(req), chat.oai.ChatStream)
+	return completeStream(ctx, chat.initRequest(req), req.reasoningMode(legacyText), chat.oai.ChatStream)
 }
 
 func (chat *OpenAIChat) MaxContextLength(model string) int {

@@ -107,11 +107,11 @@ data: [DONE]
 	}
 	require.Equal(t, reply.ToolCalls, calls)
 	model := &repo.Model{Meta: repo.ModelMeta{OutputPrice: 100}}
-	paid := ctl.resolveConsumeQuota(req, "", calls, false, model)
+	paid := ctl.resolveConsumeQuota(req, chat.Response{ToolCalls: calls}, false, model)
 	require.Positive(t, paid.TotalPrice)
-	require.Greater(t, paid.OutputTokens, ctl.resolveConsumeQuota(req, "", nil, false, model).OutputTokens)
-	require.Zero(t, ctl.resolveConsumeQuota(req, "", nil, false, model).TotalPrice)
-	require.Zero(t, ctl.resolveConsumeQuota(req, "", calls, true, model).TotalPrice)
+	require.Greater(t, paid.OutputTokens, ctl.resolveConsumeQuota(req, chat.Response{}, false, model).OutputTokens)
+	require.Zero(t, ctl.resolveConsumeQuota(req, chat.Response{}, false, model).TotalPrice)
+	require.Zero(t, ctl.resolveConsumeQuota(req, chat.Response{ToolCalls: calls}, true, model).TotalPrice)
 
 	req.Messages = append(req.Messages, chat.Message{Role: "assistant", ToolCalls: calls, ReasoningContent: thinking.Content},
 		chat.Message{Role: "tool", ToolCallID: "c", Content: "one"}, chat.Message{Role: "tool", ToolCallID: "d", Content: "two"})
@@ -220,7 +220,7 @@ func TestAgentCompletionFallback(t *testing.T) {
 	require.Error(t, mergeToolDelta(&chat.Response{}, map[int]*toolFragments{}, []chat.ToolCall{{Index: &negative}}))
 	sw, req, _ := agentWriter(t, `{"stream":true,"reasoning_effort":"off"}`)
 	defer sw.Close()
-	stub := &agentStub{chunks: []chat.Response{{Text: "answer", InputTokens: 10}, {OutputTokens: 3}}}
+	stub := &agentStub{chunks: []chat.Response{{Text: "answer", InputTokens: 10}, {OutputTokens: 3, FinishReason: "stop"}}}
 	result, err := forwardCompletion(context.Background(), stub, req, sw)
 	require.NoError(t, err)
 	require.Equal(t, 13, completionUsage(req, result).TotalTokens)

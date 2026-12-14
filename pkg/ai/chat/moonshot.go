@@ -73,7 +73,7 @@ func (chat *MoonshotChat) ChatStream(ctx context.Context, req Request) (<-chan R
 	if err != nil {
 		return nil, err
 	}
-	return completeStream(ctx, *r, chat.oai.ChatStream)
+	return completeStream(ctx, *r, req.reasoningMode(legacyText), chat.oai.ChatStream)
 }
 
 func (chat *MoonshotChat) MaxContextLength(model string) int {

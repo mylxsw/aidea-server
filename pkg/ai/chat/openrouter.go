@@ -39,7 +39,7 @@ func (chat *OpenRouterChat) Chat(ctx context.Context, req Request) (*Response, e
 
 func (chat *OpenRouterChat) ChatStream(ctx context.Context, req Request) (<-chan Response, error) {
 	req.Stream = true
-	return completeStream(ctx, chat.initRequest(req), chat.oai.ChatStream)
+	return completeStream(ctx, chat.initRequest(req), req.reasoningMode(legacyRouter), chat.oai.ChatStream)
 }
 
 func (chat *OpenRouterChat) MaxContextLength(model string) int {

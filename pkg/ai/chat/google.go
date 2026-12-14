@@ -24,6 +24,12 @@ func NewGoogleChat(gai *google.GoogleAI) *GoogleChat {
 }
 
 func (chat *GoogleChat) initRequest(req Request) (*google.Request, error) {
+	if err := req.ValidateTools(); err != nil {
+		return nil, err
+	}
+	if err := req.RestoreTools(context.Background()); err != nil {
+		return nil, err
+	}
 	req.Messages = req.Messages.Fix()
 
 	var systemMessages Messages
@@ -97,9 +103,10 @@ func (chat *GoogleChat) initRequest(req Request) (*google.Request, error) {
 			if name == "" {
 				return nil, fmt.Errorf("missing function name for tool result")
 			}
-			data := json.RawMessage(strings.TrimSpace(msg.Content))
+			text := msg.textContent()
+			data := json.RawMessage(strings.TrimSpace(text))
 			if len(data) == 0 || data[0] != '{' || !json.Valid(data) {
-				data, _ = json.Marshal(map[string]string{"result": msg.Content})
+				data, _ = json.Marshal(map[string]string{"result": text})
 			}
 			id, _ := geminiID(msg.ToolCallID)
 			part := google.MessagePart{FunctionResponse: &google.FunctionResponse{ID: id, Name: name, Response: data}}
@@ -157,6 +164,9 @@ func (chat *GoogleChat) initRequest(req Request) (*google.Request, error) {
 				return nil, err
 			}
 			id, sig := geminiID(c.ID)
+			if state, ok := req.restored[c.ID]; ok {
+				sig = state.Signature
+			}
 			contents = append(contents, google.MessagePart{FunctionCall: &google.FunctionCall{ID: id, Name: c.Function.Name, Args: args}, Signature: sig})
 		}
 		googleReq.Contents = append(googleReq.Contents, google.Message{
@@ -179,7 +189,10 @@ func (chat *GoogleChat) Chat(ctx context.Context, req Request) (*Response, error
 		return nil, err
 	}
 
-	r := geminiResponse(*res, nil)
+	r := req.geminiResponse(ctx, *res, nil)
+	if r.ErrorCode != "" {
+		return nil, fmt.Errorf("gemini: %s", r.Error)
+	}
 	return &r, nil
 }
 
@@ -199,7 +212,11 @@ func (chat *GoogleChat) ChatStream(ctx context.Context, req Request) (<-chan Res
 		defer close(res)
 		index := 0
 		for data := range stream {
-			r := geminiResponse(data, &index)
+			r := req.geminiResponse(ctx, data, &index)
+			if !req.OpenAIProtocol && !req.AgentRequest() {
+				r.Text = data.String()
+				r.ReasoningContent = ""
+			}
 			select {
 			case <-ctx.Done():
 				return
@@ -221,7 +238,7 @@ func geminiID(id string) (string, string) {
 	return key, sig
 }
 
-func geminiResponse(data google.Response, index *int) Response {
+func (req Request) geminiResponse(ctx context.Context, data google.Response, index *int) Response {
 	if data.Error != nil {
 		return Response{Error: data.Error.Message, ErrorCode: data.Error.Status}
 	}
@@ -245,7 +262,11 @@ func geminiResponse(data google.Response, index *int) Response {
 				if args == "" {
 					args = "{}"
 				}
-				call := ToolCall{ID: signedCallID(id, p.Signature), Type: "function", Function: openai.FunctionCall{Name: f.Name, Arguments: args}}
+				id, err := req.replay.save(ctx, id, nativeReplay{Signature: p.Signature})
+				if err != nil {
+					return Response{ErrorCode: "replay_error", Error: "cannot store tool replay data"}
+				}
+				call := ToolCall{ID: id, Type: "function", Function: openai.FunctionCall{Name: f.Name, Arguments: args}}
 				if index != nil {
 					call.Index = copyPtr(index)
 					(*index)++

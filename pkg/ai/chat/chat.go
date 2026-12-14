@@ -115,13 +115,13 @@ func (ms Messages) ToLogEntry() Messages {
 			Role:       msg.Role,
 			Content:    misc.ReduceString(msg.Content, 200),
 			Name:       misc.ReduceString(msg.Name, 100),
-			ToolCallID: misc.ReduceString(msg.ToolCallID, 100),
+			ToolCallID: misc.ReduceString(nativeID(msg.ToolCallID), 100),
 		}
 		if msg.Role == "tool" {
 			mm.Content = "[tool result]"
 		}
 		for _, call := range msg.ToolCalls {
-			call.ID = misc.ReduceString(call.ID, 100)
+			call.ID = misc.ReduceString(nativeID(call.ID), 100)
 			call.Function.Name = misc.ReduceString(call.Function.Name, 100)
 			call.Function.Arguments = ""
 			mm.ToolCalls = append(mm.ToolCalls, call)
@@ -219,11 +219,14 @@ func (ms Messages) Fix() Messages {
 
 // Request represents a request structure for chat completion API.
 type Request struct {
+	replay            replayScope
+	restored          map[string]nativeReplay
 	Tools             []Tool         `json:"tools,omitempty"`
 	ToolChoice        any            `json:"tool_choice,omitempty"`
 	ParallelToolCalls *bool          `json:"parallel_tool_calls,omitempty"`
 	ReasoningEffort   string         `json:"reasoning_effort,omitempty"`
 	StreamOptions     *StreamOptions `json:"stream_options,omitempty"`
+	StreamSpecified   bool           `json:"-"`
 	OpenAIProtocol    bool           `json:"-"`
 	Stream            bool           `json:"stream,omitempty"`
 	Model             string         `json:"model"`
@@ -254,7 +257,7 @@ func (req Request) EnableReasoning() bool {
 }
 
 func (req Request) EnableSearch() bool {
-	return array.In("search", req.Flags)
+	return req.UserTurn() && array.In("search", req.Flags)
 }
 
 func (req Request) Purification() Request {
@@ -331,7 +334,7 @@ func (req Request) MergeSystemPrompt(prompt string) *Request {
 
 // AddContextToLastMessage 添加上下文到最后一轮对话
 func (req Request) AddContextToLastMessage(context string) *Request {
-	if len(req.Messages) > 0 {
+	if req.UserTurn() {
 		req.Messages[len(req.Messages)-1].Content = context + "\n" + req.Messages[len(req.Messages)-1].Content
 	}
 
@@ -341,6 +344,9 @@ func (req Request) AddContextToLastMessage(context string) *Request {
 // FixContextWindow 修复请求内容，注意：上下文长度修复后，最终的上下文数量不包含 system 消息和用户最后一条消息
 func (req Request) FixContextWindow(chat Chat, maxContextMessageCount int64, maxTokenCount int, maxTokenPerMessage int) (*Request, int64, error) {
 	// 自动缩减上下文长度至满足模型要求的最大长度，尽可能避免出现超过模型上下文长度的问题
+	if err := req.ValidateTools(); err != nil {
+		return nil, 0, err
+	}
 	systemMessages := array.Filter(req.Messages, func(item Message, _ int) bool { return item.Role == "system" })
 	systemMessageLen, _ := MessageTokenCount(systemMessages, req.Model)
 
@@ -368,7 +374,7 @@ func (req Request) FixContextWindow(chat Chat, maxContextMessageCount int64, max
 
 	if len(messages) > 0 {
 		for _, msg := range messages {
-			tks, _ := TextTokenCount(msg.Content+msg.toolContext(), req.Model)
+			tks, _ := TextTokenCount(msg.textContent()+msg.toolContext(), req.Model)
 			if tks > maxTokenPerMessage {
 				return nil, 0, errors.New("单条消息长度超过最大限制，请缩短输入内容长度")
 			}
@@ -396,6 +402,7 @@ func (req Request) ResolveCalFeeModel(conf *config.Config) string {
 }
 
 type Response struct {
+	StreamEnd        bool       `json:"-"`
 	ToolCalls        []ToolCall `json:"tool_calls,omitempty"`
 	Usage            *Usage     `json:"usage,omitempty"`
 	Error            string     `json:"error,omitempty"`

@@ -18,7 +18,7 @@ func NewDeepSeekChat(oai *deepseek.DeepSeek) *DeepSeekChat {
 
 func (chat *DeepSeekChat) initRequest(req Request) openai.ChatCompletionRequest {
 	req.Model = strings.TrimPrefix(req.Model, "deepseek:")
-	if !req.AgentRequest() && req.EnableReasoning() && !strings.Contains(req.GetSystemPrompt(), "<think>") {
+	if !req.OpenAIProtocol && !req.AgentRequest() && req.EnableReasoning() && !strings.Contains(req.GetSystemPrompt(), "<think>") {
 		req = *req.MergeSystemPrompt("In every output, response using the following format:\n<think>\n{reasoning_content}\n</think>\n\n{content}")
 	}
 
@@ -31,7 +31,7 @@ func (chat *DeepSeekChat) Chat(ctx context.Context, req Request) (*Response, err
 
 func (chat *DeepSeekChat) ChatStream(ctx context.Context, req Request) (<-chan Response, error) {
 	req.Stream = true
-	return completeStream(ctx, chat.initRequest(req), chat.oai.ChatStream)
+	return completeStream(ctx, chat.initRequest(req), req.reasoningMode(legacyDeepSeek), chat.oai.ChatStream)
 }
 
 func (chat *DeepSeekChat) MaxContextLength(model string) int {

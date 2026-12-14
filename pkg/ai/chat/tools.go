@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 
@@ -118,9 +119,14 @@ func (req Request) Clone() Request {
 }
 
 func (m Message) toolContext() string {
-	extra := m.Name + m.ToolCallID + m.ReasoningContent
+	extra := m.Name + nativeID(m.ToolCallID) + m.ReasoningContent
 	if len(m.ToolCalls) > 0 {
-		data, _ := json.Marshal(m.ToolCalls)
+		calls := slices.Clone(m.ToolCalls)
+		for i := range calls {
+			calls[i].ID = nativeID(calls[i].ID)
+			calls[i].Index = nil
+		}
+		data, _ := json.Marshal(calls)
 		extra += string(data)
 	}
 	return extra
@@ -175,22 +181,14 @@ func (req Request) thinkingBudget() int {
 	}
 }
 
-// The client echoes opaque IDs. Carry native signatures across the local tool
-// round without storing provider state or adding fields to the client protocol.
-func signedCallID(id, signature string) string {
-	if signature == "" {
-		return id
-	}
-	return id + ".sig." + base64.RawURLEncoding.EncodeToString([]byte(signature))
-}
-
+// Legacy wire format. New responses use short replay references.
 func splitCallID(id string) (string, string) {
 	if key, data, ok := strings.Cut(id, ".sig."); ok {
 		if sig, err := base64.RawURLEncoding.DecodeString(data); err == nil {
 			return key, string(sig)
 		}
 	}
-	return id, ""
+	return nativeID(id), ""
 }
 
 func toolArguments(c ToolCall) (json.RawMessage, error) {
@@ -202,4 +200,105 @@ func toolArguments(c ToolCall) (json.RawMessage, error) {
 		return nil, errors.New("function arguments must be a JSON object")
 	}
 	return json.RawMessage(args), nil
+}
+
+var ErrInvalidRequest = errors.New("invalid chat request")
+
+func invalidRequest(message string) error { return fmt.Errorf("%w: %s", ErrInvalidRequest, message) }
+
+// Preserve the distinction between an omitted stream flag and explicit false.
+func (req *Request) UnmarshalJSON(data []byte) error {
+	type plain Request
+	var v struct {
+		plain
+		Stream *bool `json:"stream"`
+	}
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	*req = Request(v.plain)
+	req.StreamSpecified = v.Stream != nil
+	req.Stream = v.Stream != nil && *v.Stream
+	return nil
+}
+
+func (req Request) UserTurn() bool {
+	return len(req.Messages) > 0 && req.Messages[len(req.Messages)-1].Role == "user"
+}
+
+func (m Message) textContent() string {
+	if m.Role != "tool" || len(m.MultipartContents) == 0 {
+		return m.Content
+	}
+	var text strings.Builder
+	for _, part := range m.MultipartContents {
+		if part != nil {
+			text.WriteString(part.Text)
+		}
+	}
+	return text.String()
+}
+
+// This SDK rejects tools on the o1 series before making an HTTP request.
+func checkModelTools(model string, tools bool) error {
+	if tools && strings.HasPrefix(strings.TrimPrefix(model, "openai:"), "o1") {
+		return invalidRequest("o1 models do not support tool calls on this channel")
+	}
+	return nil
+}
+
+// One contiguous run of results must consume every outstanding ID exactly
+// once. Parallel results may arrive in any order.
+func (req Request) ValidateTools() error {
+	if err := checkModelTools(req.Model, len(req.Tools) > 0 || req.ToolChoice != nil || req.Messages.hasTools()); err != nil {
+		return err
+	}
+	pending, seen := map[string]bool{}, map[string]bool{}
+	total := 0
+	for _, m := range req.Messages {
+		if m.Role == "tool" {
+			if len(m.ToolCalls) > 0 || !pending[m.ToolCallID] {
+				return invalidRequest("unknown or duplicate tool_call_id")
+			}
+			delete(pending, m.ToolCallID)
+			for _, p := range m.MultipartContents {
+				if p == nil || p.Type != "text" || p.ImageURL != nil || p.FileURL != nil {
+					return invalidRequest("tool content must contain only text parts")
+				}
+			}
+			continue
+		}
+		if len(pending) > 0 {
+			return invalidRequest("missing tool result")
+		}
+		if m.ToolCallID != "" || (len(m.ToolCalls) > 0 && m.Role != "assistant") {
+			return invalidRequest("invalid tool message role")
+		}
+		for _, c := range m.ToolCalls {
+			id := nativeID(c.ID)
+			if strings.TrimSpace(id) == "" || seen[id] {
+				return invalidRequest("missing or duplicate tool call ID")
+			}
+			if len(id) > 512 {
+				return invalidRequest("tool call ID too long")
+			}
+			if _, value, ok := strings.Cut(c.ID, replayMarker); ok && (len(value) != 36 || strings.Contains(c.ID, ".sig.")) {
+				return invalidRequest("invalid tool replay reference")
+			}
+			if _, value, ok := strings.Cut(c.ID, ".sig."); ok {
+				total += len(value)
+				if len(value) > base64.RawURLEncoding.EncodedLen(maxReplaySize) || total > maxReplayPerRequest {
+					return invalidRequest("tool signature too large")
+				}
+				if _, sig := splitCallID(c.ID); sig == "" {
+					return invalidRequest("invalid legacy tool signature")
+				}
+			}
+			pending[c.ID], seen[id] = true, true
+		}
+	}
+	if len(pending) > 0 {
+		return invalidRequest("missing tool result")
+	}
+	return nil
 }

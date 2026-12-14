@@ -34,6 +34,9 @@ func ReduceMessageContextUpToContextWindow(messages Messages, maxContext int) Me
 // ReduceMessageContext 递归减少对话上下文
 func ReduceMessageContext(messages Messages, model string, maxTokens int) (reducedMessages Messages, tokenCount int, err error) {
 	if messages.hasTools() {
+		if err := (Request{Messages: messages}).ValidateTools(); err != nil {
+			return nil, 0, err
+		}
 		// Only discard complete older turns. Reject an oversized active turn.
 		for {
 			if len(messages) == 0 || messages[0].Role == "tool" {

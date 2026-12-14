@@ -108,6 +108,7 @@ func NewTextMessage(role string, text string) Message {
 }
 
 type MessageContent struct {
+	Data      string          `json:"data,omitempty"`
 	ID        string          `json:"id,omitempty"`
 	Name      string          `json:"name,omitempty"`
 	Input     json.RawMessage `json:"input,omitempty"`
@@ -353,20 +354,16 @@ func (ai *Anthropic) ChatStream(ctx context.Context, req MessageRequest) (<-chan
 				return
 			}
 
-			if chatResponse.Type == "message_stop" {
-				return
-			}
-
 			// Legacy SDK consumers access Delta on every successful event.
 			if chatResponse.Delta == nil {
 				chatResponse.Delta = &MessageDelta{}
 			}
-			if chatResponse.Error != nil || array.In(chatResponse.Type, []string{"message_start", "content_block_start", "content_block_stop", "content_block_delta", "message_delta"}) {
+			if chatResponse.Error != nil || array.In(chatResponse.Type, []string{"message_stop", "message_start", "content_block_start", "content_block_stop", "content_block_delta", "message_delta"}) {
 				select {
 				case <-ctx.Done():
 					return
 				case res <- chatResponse:
-					if chatResponse.Error != nil || chatResponse.Delta.StopReason != "" {
+					if chatResponse.Type == "message_stop" || chatResponse.Error != nil || chatResponse.Delta.StopReason != "" {
 						return
 					}
 				}

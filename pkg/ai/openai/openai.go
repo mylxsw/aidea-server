@@ -151,12 +151,15 @@ func (client *realClientImpl) CreateChatCompletionStream(ctx context.Context, re
 }
 
 type ChatStreamResponse struct {
+	Done         bool   `json:"-"`
 	Code         string `json:"code,omitempty"`
 	ErrorMessage string `json:"error_message,omitempty"`
 	ChatResponse *openai.ChatCompletionStreamResponse
 }
 
 func (client *realClientImpl) ChatStream(ctx context.Context, request openai.ChatCompletionRequest) (<-chan ChatStreamResponse, error) {
+	end := &streamEnd{}
+	ctx = context.WithValue(ctx, streamEndKey{}, end)
 	stream, err := client.CreateChatCompletionStream(ctx, request)
 	if err != nil {
 		return nil, err
@@ -170,9 +173,16 @@ func (client *realClientImpl) ChatStream(ctx context.Context, request openai.Cha
 			stream.Close()
 		}()
 
+		finished := false
 		for {
 			response, err := stream.Recv()
 			if errors.Is(err, io.EOF) {
+				if !finished && end.done {
+					select {
+					case <-ctx.Done():
+					case res <- ChatStreamResponse{Done: true}:
+					}
+				}
 				return
 			}
 
@@ -184,6 +194,11 @@ func (client *realClientImpl) ChatStream(ctx context.Context, request openai.Cha
 				return
 			}
 
+			for _, choice := range response.Choices {
+				if choice.FinishReason != "" {
+					finished = true
+				}
+			}
 			select {
 			case <-ctx.Done():
 				return

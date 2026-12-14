@@ -63,7 +63,7 @@ func (ai *ZhipuChat) initRequest(req Request) zhipuai.ChatRequest {
 }
 
 func (ai *ZhipuChat) Chat(ctx context.Context, req Request) (*Response, error) {
-	if req.AgentRequest() {
+	if req.OpenAIProtocol || req.AgentRequest() {
 		client, err := ai.ai.CompatibleClient()
 		if err != nil {
 			return nil, err
@@ -87,7 +87,7 @@ func (ai *ZhipuChat) Chat(ctx context.Context, req Request) (*Response, error) {
 }
 
 func (ai *ZhipuChat) ChatStream(ctx context.Context, req Request) (<-chan Response, error) {
-	if req.AgentRequest() {
+	if req.OpenAIProtocol || req.AgentRequest() {
 		client, err := ai.ai.CompatibleClient()
 		if err != nil {
 			return nil, err

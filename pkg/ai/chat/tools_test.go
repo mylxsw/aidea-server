@@ -380,7 +380,7 @@ func TestAgentNativeParallelResults(t *testing.T) {
 	require.Equal(t, "stop", anthropicFinish("end_turn"))
 	require.Equal(t, "length", anthropicFinish("max_tokens"))
 	for reason, want := range map[string]string{"STOP": "stop", "MAX_TOKENS": "length", "SAFETY": "content_filter"} {
-		part := geminiResponse(google.Response{Candidates: []google.Candidate{{FinishReason: reason, Content: google.Message{Parts: []google.MessagePart{{Text: "answer"}}}}}}, nil)
+		part := req.geminiResponse(context.Background(), google.Response{Candidates: []google.Candidate{{FinishReason: reason, Content: google.Message{Parts: []google.MessagePart{{Text: "answer"}}}}}}, nil)
 		require.Equal(t, want, part.FinishReason)
 		require.Equal(t, "answer", part.Text)
 	}

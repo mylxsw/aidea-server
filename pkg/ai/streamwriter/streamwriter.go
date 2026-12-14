@@ -21,6 +21,8 @@ type StreamWriter struct {
 	once      sync.Once
 	sseInited bool
 	jsonMode  bool
+	standard  bool
+	aborted   bool
 	debug     bool
 
 	onClosedSync sync.Once
@@ -64,7 +66,7 @@ func (sw *StreamWriter) handleClosed() {
 		if sw.ws != nil {
 			_ = sw.ws.Close()
 		} else {
-			if sw.sseInited {
+			if sw.sseInited && !sw.aborted {
 				// 写入结束标志
 				_, _ = sw.w.Write([]byte("data: [DONE]\n\n"))
 				if f, ok := sw.w.(http.Flusher); ok {
@@ -80,10 +82,15 @@ func (sw *StreamWriter) handleClosed() {
 }
 
 func New[T InitRequest[T]](enableWs bool, enableCors bool, r *http.Request, w http.ResponseWriter) (*StreamWriter, *T, error) {
+	return NewWithProtocol[T](enableWs, enableCors, r, w, false)
+}
+
+func NewWithProtocol[T InitRequest[T]](enableWs bool, enableCors bool, r *http.Request, w http.ResponseWriter, standard bool) (*StreamWriter, *T, error) {
 	sw := &StreamWriter{
 		r:          r,
 		w:          w,
 		enableCors: enableCors,
+		standard:   standard,
 	}
 
 	var req T
@@ -113,7 +120,7 @@ func New[T InitRequest[T]](enableWs bool, enableCors bool, r *http.Request, w ht
 			}
 
 			if err := json.Unmarshal(msg, &req); err != nil {
-				misc.NoError(sw.WriteStream(NewErrorWithCodeResponse(fmt.Errorf("invalid request: %v", err), http.StatusBadRequest)))
+				misc.NoError(sw.WriteErrorStream(fmt.Errorf("invalid request: %v", err), http.StatusBadRequest))
 				misc.NoError(wsConn.Close())
 				return nil, nil, err
 			}
@@ -134,7 +141,8 @@ func New[T InitRequest[T]](enableWs bool, enableCors bool, r *http.Request, w ht
 		}
 	} else {
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			sw.writeJSON(NewErrorWithCodeResponse(fmt.Errorf("invalid request: %v", err), http.StatusBadRequest), http.StatusBadRequest)
+			sw.jsonMode = true
+			_ = sw.WriteErrorStream(fmt.Errorf("invalid request: %v", err), http.StatusBadRequest)
 			return nil, nil, err
 		}
 	}
@@ -163,10 +171,38 @@ func (sw *StreamWriter) initSSE() {
 	})
 }
 
-// SetJSONMode selects a single HTTP JSON response instead of an SSE stream.
-func (sw *StreamWriter) SetJSONMode() { sw.jsonMode = sw.ws == nil }
+func (sw *StreamWriter) SetOpenAI(stream bool) {
+	sw.standard = true
+	sw.jsonMode = !stream && sw.ws == nil
+}
+
+// An aborted stream must never carry the successful [DONE] sentinel.
+func (sw *StreamWriter) Abort() { sw.aborted = true }
+
+func OpenAIError(err error, status int) any {
+	typ := "invalid_request_error"
+	switch {
+	case status == http.StatusUnauthorized:
+		typ = "authentication_error"
+	case status == http.StatusForbidden:
+		typ = "permission_error"
+	case status == http.StatusTooManyRequests:
+		typ = "rate_limit_error"
+	case status >= 500:
+		typ = "server_error"
+	}
+	return map[string]any{"error": map[string]any{"type": typ, "message": err.Error(), "code": status}}
+}
 
 func (sw *StreamWriter) WriteErrorStream(err error, statusCode int) error {
+	if sw.standard {
+		sw.Abort()
+		payload := OpenAIError(err, statusCode)
+		if !sw.sseInited && sw.ws == nil {
+			return sw.writeJSON(payload, statusCode)
+		}
+		return sw.WriteStream(payload)
+	}
 	if sw.jsonMode {
 		return sw.writeJSON(NewErrorWithCodeResponse(err, statusCode), statusCode)
 	}

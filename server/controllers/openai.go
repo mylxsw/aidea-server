@@ -37,11 +37,13 @@ import (
 	"github.com/mylxsw/glacier/infra"
 	"github.com/mylxsw/glacier/web"
 	"github.com/mylxsw/go-utils/ternary"
+	"github.com/redis/go-redis/v9"
 	"github.com/sashabaranov/go-openai"
 )
 
 // OpenAIController OpenAI 控制器
 type OpenAIController struct {
+	replayDB    *redis.Client `autowire:"@"`
 	conf        *config.Config
 	chat        chat.Chat                `autowire:"@"`
 	client      openaiHelper.Client      `autowire:"@"`
@@ -269,32 +271,42 @@ func (ctl *OpenAIController) Chat(ctx context.Context, webCtx web.Context, user 
 		}
 	}
 
-	if user.User == nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		_, _ = w.Write([]byte(`{"error": "用户未登录，请先登录后再试"}`))
-		return
-	}
-
-	// 流控，避免单一用户过度使用
-	if err := ctl.rateLimitPass(ctx, client, user.User); err != nil {
-		if errors.Is(err, rate.ErrDailyFreeLimitExceeded) {
-			w.WriteHeader(http.StatusUnauthorized)
-		} else {
-			w.WriteHeader(http.StatusTooManyRequests)
+	protocol := webCtx.Header("X-AIdea-Protocol")
+	standard := ctl.apiMode || protocol == "openai"
+	reject := func(err error, status int) {
+		if standard {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_ = json.NewEncoder(w).Encode(streamwriter.OpenAIError(err, status))
+			return
 		}
+		w.WriteHeader(status)
 		_, _ = w.Write([]byte(fmt.Sprintf(`{"error": %s}`, strconv.Quote(err.Error()))))
+	}
+	if user.User == nil {
+		reject(errors.New("用户未登录，请先登录后再试"), http.StatusUnauthorized)
 		return
 	}
-
-	sw, req, err := streamwriter.New[chat.Request](
-		webCtx.Input("ws") == "true", ctl.conf.EnableCORS, webCtx.Request().Raw(), w,
+	if err := ctl.rateLimitPass(ctx, client, user.User); err != nil {
+		status := http.StatusTooManyRequests
+		if errors.Is(err, rate.ErrDailyFreeLimitExceeded) {
+			status = http.StatusUnauthorized
+		}
+		reject(err, status)
+		return
+	}
+	sw, req, err := streamwriter.NewWithProtocol[chat.Request](
+		webCtx.Input("ws") == "true", ctl.conf.EnableCORS, webCtx.Request().Raw(), w, standard,
 	)
 	if err != nil {
 		log.F(log.M{"user": user.User.ID, "client": client}).Errorf("create stream writer failed: %s", err)
 		return
 	}
 	defer sw.Close()
-	ctl.configureCompletion(req, sw, webCtx.Header("X-AIdea-Protocol"))
+	ctl.configureCompletion(req, sw, protocol)
+	if !ctl.prepareToolTurn(ctx, req, sw, user.User.ID) {
+		return
+	}
 
 	subCtx, subCancel := context.WithCancel(ctx)
 	sw.SetOnClosed(subCancel)
@@ -471,16 +483,7 @@ func (ctl *OpenAIController) Chat(ctx context.Context, webCtx web.Context, user 
 				func() int { return 5 },
 			)
 
-			searchResult, err := ctl.search.Search(ctx, &search.Request{
-				Query: req.Messages[len(req.Messages)-1].Content,
-				Histories: array.Map(req.Messages, func(item chat.Message, _ int) search.History {
-					return search.History{
-						Role:    item.Role,
-						Content: item.Content,
-					}
-				}),
-				ResultCount: req.SearchCount,
-			})
+			searchResult, err := ctl.search.Search(ctx, searchRequest(req))
 			if err != nil {
 				log.F(log.M{"model": req.Model, "message": req.Messages.ToLogEntry()}).Errorf("search failed: %v", err)
 			} else {
@@ -531,7 +534,10 @@ func (ctl *OpenAIController) Chat(ctx context.Context, webCtx web.Context, user 
 	}
 
 	// 返回自定义控制信息，告诉客户端当前消耗情况
-	quotaConsume = ctl.resolveConsumeQuota(req, replyText+thinkingProcess.Content, reply.ToolCalls, leftCount > 0, mod)
+	if !req.OpenAIProtocol {
+		reply = chat.Response{Text: replyText + thinkingProcess.Content}
+	}
+	quotaConsume = ctl.resolveConsumeQuota(req, reply, leftCount > 0, mod)
 
 	func() {
 		ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -578,7 +584,9 @@ func (ctl *OpenAIController) Chat(ctx context.Context, webCtx web.Context, user 
 			meta.InputPrice = quotaConsume.InputPrice
 			meta.OutputPrice = quotaConsume.OutputPrice
 			meta.ReqPrice = quotaConsume.PerReqPrice
-			meta.SearchPrice = int64(mod.Meta.SearchPrice)
+			if req.UserTurn() {
+				meta.SearchPrice = int64(mod.Meta.SearchPrice)
+			}
 
 			if err := quotaRepo.QuotaConsume(ctx, user.User.ID, quotaConsume.TotalPrice, meta); err != nil {
 				log.Errorf("used quota add failed: %s", err)
@@ -677,6 +685,11 @@ func (ctl *OpenAIController) handleChat(
 	if req.OpenAIProtocol {
 		r, err := forwardCompletion(chatCtx, ctl.chat, req, sw)
 		if err != nil {
+			if errors.Is(err, chat.ErrInvalidRequest) {
+				ctl.makeChatQuestionFailed(ctx, questionID, err)
+				misc.NoError(sw.WriteErrorStream(err, http.StatusBadRequest))
+				return chat.Response{}, ThinkingProcess{}, ErrChatResponseHasSent
+			}
 			// Once a delta is visible, a retry could execute the same tool twice.
 			if !hasOutput(r) && retryTimes < maxRetryTimes && time.Since(startTime) < 60*time.Second && chatCtx.Err() == nil {
 				return chat.Response{}, ThinkingProcess{}, ErrChatShouldRetry
@@ -921,16 +934,11 @@ func (qc QuotaConsume) TotalTokens() int {
 	return qc.InputTokens + qc.OutputTokens
 }
 
-func (ctl *OpenAIController) resolveConsumeQuota(req *chat.Request, replyText string, calls []chat.ToolCall, isFreeRequest bool, mod *repo.Model) QuotaConsume {
-	inputTokens, _ := req.InputTokenCount()
-	outputTokens, _ := chat.MessageTokenCount(
-		chat.Messages{{
-			Role:      "assistant",
-			Content:   replyText,
-			ToolCalls: calls,
-		}}, req.Model,
-	)
-
+func (ctl *OpenAIController) resolveConsumeQuota(req *chat.Request, reply chat.Response, isFreeRequest bool, mod *repo.Model) QuotaConsume {
+	// Use exactly the usage reported to V3, including the same fallback when
+	// no upstream usage was supplied. V2 always estimates its original text.
+	usage := completionUsage(req, reply)
+	inputTokens, outputTokens := usage.PromptTokens, usage.CompletionTokens
 	ret := QuotaConsume{
 		InputTokens:  inputTokens,
 		OutputTokens: outputTokens,
@@ -940,7 +948,7 @@ func (ctl *OpenAIController) resolveConsumeQuota(req *chat.Request, replyText st
 	ret.TotalPrice += ret.SearchPrice
 
 	// 免费请求，不扣除智慧果
-	if isFreeRequest || (replyText == "" && len(calls) == 0) {
+	if isFreeRequest || (reply.Text == "" && len(reply.ToolCalls) == 0) {
 		ret.TotalPrice = 0
 	}
 
@@ -964,7 +972,7 @@ func (ctl *OpenAIController) makeChatQuestionFailed(ctx context.Context, questio
 
 // saveChatQuestion 保存用户聊天问题
 func (ctl *OpenAIController) saveChatQuestion(ctx context.Context, user *auth.User, req *chat.Request, client *auth.ClientInfo) int64 {
-	if ctl.conf.EnableRecordChat && !ctl.apiMode {
+	if req.UserTurn() && ctl.conf.EnableRecordChat && !ctl.apiMode {
 		lastMessage := req.Messages[len(req.Messages)-1]
 		meta := repo.MessageMeta{
 			HistoryID: req.HistoryID,
@@ -1129,4 +1137,36 @@ func (ctl *OpenAIController) Images(ctx context.Context, webCtx web.Context, use
 	}()
 
 	return webCtx.JSON(resp)
+}
+
+func (ctl *OpenAIController) prepareToolTurn(ctx context.Context, req *chat.Request, sw *streamwriter.StreamWriter, userID int64) bool {
+	if err := req.ValidateTools(); err != nil {
+		misc.NoError(sw.WriteErrorStream(err, http.StatusBadRequest))
+		return false
+	}
+	req.BindReplay(userID, ctl.replayDB)
+	if err := req.RestoreTools(ctx); err != nil {
+		if errors.Is(err, chat.ErrInvalidRequest) {
+			misc.NoError(sw.WriteErrorStream(err, http.StatusBadRequest))
+		} else {
+			misc.NoError(sw.WriteErrorStream(errors.New("tool replay unavailable"), http.StatusServiceUnavailable))
+		}
+		return false
+	}
+	return true
+}
+
+func searchRequest(req *chat.Request) *search.Request {
+	if !req.UserTurn() {
+		return nil
+	}
+	last := len(req.Messages) - 1
+	r := &search.Request{Query: req.Messages[last].Content, ResultCount: req.SearchCount}
+	for _, m := range req.Messages[:last] {
+		if m.Role == "tool" || len(m.ToolCalls) > 0 {
+			continue
+		}
+		r.Histories = append(r.Histories, search.History{Role: m.Role, Content: m.Content})
+	}
+	return r
 }

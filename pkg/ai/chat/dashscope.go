@@ -143,7 +143,7 @@ func (ds *DashScopeChat) initRequest(req Request) dashscope.ChatRequest {
 }
 
 func (ds *DashScopeChat) Chat(ctx context.Context, req Request) (*Response, error) {
-	if req.AgentRequest() {
+	if req.OpenAIProtocol || req.AgentRequest() {
 		client, err := ds.dashscope.CompatibleClient()
 		if err != nil {
 			return nil, err
@@ -169,7 +169,7 @@ func (ds *DashScopeChat) Chat(ctx context.Context, req Request) (*Response, erro
 }
 
 func (ds *DashScopeChat) ChatStream(ctx context.Context, req Request) (<-chan Response, error) {
-	if req.AgentRequest() {
+	if req.OpenAIProtocol || req.AgentRequest() {
 		client, err := ds.dashscope.CompatibleClient()
 		if err != nil {
 			return nil, err

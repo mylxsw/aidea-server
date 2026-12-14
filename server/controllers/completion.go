@@ -2,7 +2,9 @@ package controllers
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"strings"
 	"time"
 
@@ -40,8 +42,12 @@ type completionDelta struct {
 // would otherwise be indistinguishable from the legacy app protocol.
 func (ctl *OpenAIController) configureCompletion(req *chat.Request, sw *streamwriter.StreamWriter, protocol string) {
 	req.OpenAIProtocol = ctl.apiMode || req.AgentRequest() || protocol == "openai"
-	if req.OpenAIProtocol && !req.Stream {
-		sw.SetJSONMode()
+	// The independent endpoint historically streamed when stream was absent.
+	if ctl.apiMode && !req.StreamSpecified && protocol != "openai" && !req.AgentRequest() {
+		req.Stream = true
+	}
+	if req.OpenAIProtocol {
+		sw.SetOpenAI(req.Stream)
 	}
 }
 
@@ -50,9 +56,24 @@ func completionUsage(req *chat.Request, r chat.Response) *chat.Usage {
 	if r.Usage != nil {
 		u = *r.Usage
 	}
-	if u.PromptTokens == 0 && u.CompletionTokens == 0 && u.TotalTokens == 0 {
-		u.PromptTokens, _ = req.InputTokenCount()
-		u.CompletionTokens, _ = chat.MessageTokenCount(chat.Messages{assistantMessage(r)}, req.Model)
+	// Some providers send only one counter. Prefer a reported split, then
+	// derive the missing side from the total before using a local estimate.
+	if u.PromptTokens == 0 {
+		if u.TotalTokens >= u.CompletionTokens && u.CompletionTokens > 0 {
+			u.PromptTokens = u.TotalTokens - u.CompletionTokens
+		} else {
+			u.PromptTokens, _ = req.InputTokenCount()
+			if u.TotalTokens > 0 {
+				u.PromptTokens = min(u.PromptTokens, u.TotalTokens)
+			}
+		}
+	}
+	if u.CompletionTokens == 0 {
+		if u.TotalTokens > 0 && u.TotalTokens >= u.PromptTokens {
+			u.CompletionTokens = u.TotalTokens - u.PromptTokens
+		} else {
+			u.CompletionTokens, _ = chat.MessageTokenCount(chat.Messages{assistantMessage(r)}, req.Model)
+		}
 	}
 	if u.TotalTokens == 0 {
 		u.TotalTokens = u.PromptTokens + u.CompletionTokens
@@ -72,6 +93,24 @@ func finishReason(r chat.Response) string {
 		return "tool_calls"
 	}
 	return "stop"
+}
+
+func validAnswer(r chat.Response) error {
+	if len(r.ToolCalls) == 0 {
+		if r.FinishReason == "tool_calls" || (strings.TrimSpace(r.Text) == "" && r.FinishReason != "content_filter") {
+			return ErrChatResponseEmpty
+		}
+		return nil
+	}
+	ids := map[string]bool{}
+	for _, call := range r.ToolCalls {
+		args := strings.TrimSpace(call.Function.Arguments)
+		if call.ID == "" || ids[call.ID] || call.Function.Name == "" || call.Type != "function" || !strings.HasPrefix(args, "{") || !json.Valid([]byte(args)) {
+			return errors.New("incomplete upstream tool call")
+		}
+		ids[call.ID] = true
+	}
+	return nil
 }
 
 func hasOutput(r chat.Response) bool {
@@ -122,8 +161,11 @@ func forwardCompletion(ctx context.Context, client chat.Chat, req *chat.Request,
 		if err != nil {
 			return chat.Response{}, err
 		}
-		if r == nil || !hasOutput(*r) {
+		if r == nil {
 			return chat.Response{}, ErrChatResponseEmpty
+		}
+		if err := validAnswer(*r); err != nil {
+			return chat.Response{}, err
 		}
 		reason, msg := finishReason(*r), assistantMessage(*r)
 		event.Choices = []completionChoice{{Message: &msg, FinishReason: &reason}}
@@ -139,7 +181,12 @@ func forwardCompletion(ctx context.Context, client chat.Chat, req *chat.Request,
 	var result chat.Response
 	fragments := map[int]*toolFragments{}
 	var text, reasoning strings.Builder
-	var sent bool
+	var sent, completed bool
+	defer func() {
+		if sent && !completed {
+			sw.Abort()
+		}
+	}()
 	timer := time.NewTimer(600 * time.Second)
 	defer timer.Stop()
 	for {
@@ -174,6 +221,9 @@ func forwardCompletion(ctx context.Context, client chat.Chat, req *chat.Request,
 		if part.Usage != nil {
 			result.Usage = part.Usage
 		}
+		if part.StreamEnd {
+			result.StreamEnd = true
+		}
 		if part.FinishReason != "" {
 			result.FinishReason = part.FinishReason
 		}
@@ -197,8 +247,17 @@ func forwardCompletion(ctx context.Context, client chat.Chat, req *chat.Request,
 			return result, err
 		}
 	}
-	if !hasOutput(result) {
-		return result, ErrChatResponseEmpty
+	if err := validAnswer(result); err != nil {
+		return result, err
+	}
+	switch result.FinishReason {
+	case "stop", "length", "tool_calls", "content_filter", "function_call":
+	case "":
+		if !result.StreamEnd {
+			return result, io.ErrUnexpectedEOF
+		}
+	default:
+		return result, errors.New("invalid upstream finish reason")
 	}
 	reason := finishReason(result)
 	event.Choices = []completionChoice{{Delta: &completionDelta{}, FinishReason: &reason}}
@@ -212,5 +271,6 @@ func forwardCompletion(ctx context.Context, client chat.Chat, req *chat.Request,
 			return result, err
 		}
 	}
+	completed = true
 	return result, nil
 }

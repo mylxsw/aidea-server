@@ -105,7 +105,13 @@ func (t *CustomRequestTransport) RoundTrip(req *http.Request) (*http.Response, e
 		req.Header.Set(k, v[0])
 	}
 
-	return t.Origin.RoundTrip(req)
+	resp, err := t.Origin.RoundTrip(req)
+	if err == nil {
+		if end, ok := req.Context().Value(streamEndKey{}).(*streamEnd); ok {
+			resp.Body = &observedBody{ReadCloser: resp.Body, end: end}
+		}
+	}
+	return resp, err
 }
 
 func NewCustomRequestTransport(origin http.RoundTripper, header http.Header) *CustomRequestTransport {
@@ -134,4 +140,34 @@ func NewCompatibleClient(baseURL, key string) Client {
 	cfg.BaseURL = baseURL
 	cfg.HTTPClient = &http.Client{Transport: NewCustomRequestTransport(http.DefaultTransport, nil)}
 	return New(nil, []*sdk.Client{sdk.NewClientWithConfig(cfg)})
+}
+
+// The SDK returns io.EOF for both a transport EOF and data: [DONE].
+// Observe only short SSE lines, even when the marker spans multiple reads.
+type streamEndKey struct{}
+type streamEnd struct{ done bool }
+type observedBody struct {
+	io.ReadCloser
+	end  *streamEnd
+	line [32]byte
+	size int
+}
+
+func (b *observedBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	data := p[:n]
+	for len(data) > 0 && !b.end.done {
+		line, rest, complete := bytes.Cut(data, []byte{'\n'})
+		b.size += copy(b.line[b.size:], line)
+		if !complete {
+			break
+		}
+		if b.size < len(b.line) {
+			value, isData := bytes.CutPrefix(bytes.TrimSpace(b.line[:b.size]), []byte("data:"))
+			b.end.done = isData && bytes.Equal(bytes.TrimSpace(value), []byte("[DONE]"))
+		}
+		b.size = 0
+		data = rest
+	}
+	return n, err
 }
