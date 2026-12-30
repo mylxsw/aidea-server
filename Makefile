@@ -3,8 +3,10 @@ GitCommit := $(shell git rev-parse HEAD)
 DIR := $(shell pwd)
 LDFLAGS := -s -w -X main.Version=$(Version) -X main.GitCommit=$(GitCommit) -X main.DEBUG=true
 
+# -trimpath keeps the checkout path out of the Go build cache key, so a new
+# worktree or clone reuses the packages that another one already compiled.
 build: doc
-	go build -race -ldflags "$(LDFLAGS)" -o build/debug/aidea-server main.go
+	go build -trimpath -race -ldflags "$(LDFLAGS)" -o build/debug/aidea-server main.go
 
 build-release: doc
 	GOOS=linux GOARCH=amd64 go build -ldflags "$(LDFLAGS)" -o build/release/aidea-server-linux main.go
