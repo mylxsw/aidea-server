@@ -44,7 +44,7 @@ V3 计划支持 Claude、GPT、Gemini、Grok、DeepSeek、Qwen、Kimi、GLM、�
 - `config/`, `migrate/` · 配置与数据库迁移
 
 ```bash
-go build -o build/debug/aidea-server main.go
+go build -trimpath -o build/debug/aidea-server main.go
 ```
 
 ## 社区交流

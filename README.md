@@ -44,7 +44,7 @@ The existing Go service follows the V2 architecture in the [`v2.x` source tree](
 - `config/`, `migrate/` · Configuration and database migrations
 
 ```bash
-go build -o build/debug/aidea-server main.go
+go build -trimpath -o build/debug/aidea-server main.go
 ```
 
 ## Community
